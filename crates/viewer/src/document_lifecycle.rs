@@ -35,7 +35,7 @@ impl FitsApp {
         self.environment.abandon();self.coordinates.cancel(ctx,&self.science,self.generation);self.coordinates=coordinates::Coordinates::default();
         self.wcs_override=None;self.wcs_result=None;self.wcs_pixel=None;self.wcs_pending=false;self.wcs_disabled=false;self.wcs_text.clear();self.wcs_cache.clear();
         let mut slot=self.pending.lock().unwrap();slot.0+=1;slot.1=None;drop(slot);
-        self.loading=false;self.first_frame=false;self.remote=None;self.error.clear();self.image=None;self.texture=None;self.scale_mapping=None;self.stats=Default::default();self.path.clear();self.cursor.clear();self.tools.histogram=None;self.regions=regions_ui::Regions::default();
+        self.loading=false;self.first_frame=false;self.initial_request_pending=false;self.remote=None;self.error.clear();self.image=None;self.texture=None;self.scale_mapping=None;self.stats=Default::default();self.path.clear();self.path_input.clear();self.cursor.clear();self.tools.histogram=None;self.regions=regions_ui::Regions::default();self.overlay_controls_rect=None;
         #[cfg(feature="pro")] {self.pro=None;self.multi=None;self.pro_dock=None;}
         self.header=Default::default();self.saved_multi=serde_json::Value::Null;self.pending_view=None;
         self.generation+=1;self.science.bind_document(self.generation);self.science.request(ctx,self.generation,"release_view",json!({}));self.lifecycle=State::default();

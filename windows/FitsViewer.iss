@@ -1,14 +1,14 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.6"
+  #define AppVersion "0.1.8"
 #endif
 #ifndef AppNumericVersion
-  #define AppNumericVersion "0.1.6.0"
+  #define AppNumericVersion "0.1.8.0"
 #endif
 #ifndef PayloadDir
   #define PayloadDir "payload"
 #endif
 #ifndef ReleaseDir
-  #define ReleaseDir "..\release\0.1.6"
+  #define ReleaseDir "..\release\0.1.8"
 #endif
 #define WheelName "fitsviewer-" + AppVersion + "-py3-none-win_amd64.whl"
 

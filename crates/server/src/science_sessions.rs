@@ -7,9 +7,47 @@ use std::{collections::HashMap,time::{Duration,Instant}};
 pub enum Role {View,Pro,Gaia}
 impl Role {
     pub fn of(operation:&str,params:&Value)->Self {
+        if operation=="job_start" && ["dependency_probe","dependency_install"].iter().any(|name|params["operation"]==*name) {return Self::View;}
         if operation.starts_with("gaia_") || operation=="job_start" && params["operation"]=="gaia_solve" || params["_science_role"]=="gaia"{return Self::Gaia;}
-        if operation.starts_with("environment_") || ["dependency_probe","dependency_install"].contains(&operation) || operation=="job_start" && ["dependency_probe","dependency_install"].iter().any(|name|params["operation"]==*name) || ["job_status","job_cancel"].contains(&operation) && params["_science_role"]=="view" || ["capabilities","wcs","artifact_refs","view_heartbeat","release_view","release_document"].contains(&operation){Self::View}else{Self::Pro}
+        if operation.starts_with("environment_") || ["dependency_probe","dependency_install"].contains(&operation) || ["job_status","job_cancel"].contains(&operation) && params["_science_role"]=="view" || ["capabilities","wcs","artifact_refs","view_heartbeat","release_view","release_document"].contains(&operation){Self::View}else{Self::Pro}
     }
+    fn label(self)->&'static str {
+        match self { Self::View=>"view", Self::Pro=>"pro", Self::Gaia=>"gaia" }
+    }
+}
+
+/// Bind the worker's job arguments to the same tags used by the host leases.
+pub fn bind_job_params(operation:&str,params:&mut Value)->Result<(),String> {
+    if !["job_start","job_status","job_cancel"].contains(&operation) {return Ok(());}
+    let role=Role::of(operation,params);
+    let outer=params.as_object_mut().ok_or("Scientific job arguments must be an object")?;
+    for key in ["_document_generation","_role_epoch","_gaia_generation"] {
+        if outer.get(key).is_some_and(|tag|!tag.is_null() && tag.as_u64().is_none()) {
+            return Err(format!("Invalid scientific job tag {key}"));
+        }
+    }
+    if outer.get("_viewer_session").is_some_and(|tag|!tag.as_str().is_some_and(|owner|!owner.is_empty() && owner.len()<=128)) {
+        return Err("Invalid viewer session".into());
+    }
+    // The scoped broker historically passes null for an absent Gaia tag.
+    outer.retain(|key,value|!value.is_null() || !["_document_generation","_role_epoch","_gaia_generation"].contains(&key.as_str()));
+    if operation=="job_start" || ["_viewer_session","_document_generation","_role_epoch","_gaia_generation","_science_role"].iter().any(|key|outer.contains_key(*key)){
+        outer.insert("_science_role".into(),role.label().into());
+    }
+    if operation=="job_start" {
+        let keys=["_viewer_session","_document_generation","_role_epoch","_gaia_generation","_science_role","_file_capability","_job_id"];
+        let mut tags=serde_json::Map::new();
+        for key in keys {
+            if key!="_job_id" {
+                if let Some(tag)=outer.get(key) {tags.insert(key.into(),tag.clone());}
+            }
+        }
+        let inner=outer.entry("params").or_insert_with(||Value::Object(Default::default()));
+        let inner=inner.as_object_mut().ok_or("Scientific job params must be an object")?;
+        for key in keys {inner.remove(key);}
+        inner.extend(tags);
+    }
+    Ok(())
 }
 #[derive(Clone,Debug)]
 pub struct Release {pub owner:String,pub role:Role,pub epoch:Option<u64>,pub document:Option<u64>,pub close_view:bool}

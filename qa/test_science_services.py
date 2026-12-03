@@ -3,7 +3,7 @@
 真实单位/WCS数值、重复匹配、VO字段语义与恶意下载边界；在线可用性另行小查询。
 """
 from pathlib import Path
-import bz2,gzip,io,json,sys,tempfile,threading,unittest
+import bz2,gzip,io,json,struct,sys,tempfile,threading,unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -43,6 +43,166 @@ class Services(unittest.TestCase):
         wcs.wcs.crpix=[50.5,40.5];wcs.wcs.cd=np.array([[-1.,.2],[.2,1.]])/3600;wcs.wcs.radesys='ICRS'
         path=self.path/'field.fits';fits.PrimaryHDU(np.ones((80,100),dtype='f4'),header=wcs.to_header()).writeto(path)
         return path,wcs
+
+    def test_core_packet_i64_scales_before_floating_point_and_masks_raw_blank(self):
+        path=self.path/'packet.fits';path.touch()
+        minimum=-(1<<63)
+        raw=np.array([minimum,minimum+1,minimum+2,minimum+3],dtype='<i8')
+        for header,scale,zero,expected in (
+            ('',1.,float(1<<63),[0.,1.,np.nan,3.]),
+            ('BZERO   = 9223372036854775813 / original FITS value',1.,float(1<<63),[5.,6.,np.nan,8.]),
+            ('BSCALE  = 2.0D+00\nBZERO   = 18446744073709551616',2.,float(1<<64),[0.,2.,np.nan,6.]),
+            ('BSCALE  = -1\nBZERO   = -9223372036854775808',-1.,float(minimum),[0.,-1.,np.nan,-3.]),
+        ):
+            with self.subTest(header=header):
+                meta=json.dumps(dict(width=4,height=1,bitpix=64,blank=minimum+2,bscale=scale,bzero=zero,header=header)).encode()
+                packet=struct.pack('<I',len(meta))+meta+raw.tobytes()
+
+                def core_packet(*args,stdout,**kwargs):
+                    stdout.write(packet);stdout.flush()
+                    return SimpleNamespace(poll=lambda:0,returncode=0,wait=lambda:0)
+
+                with patch.dict(science.os.environ,{'FITSVIEWER_CORE_BINARY':'fixture'}),patch.object(science.subprocess,'Popen',side_effect=core_packet):
+                    result=self.worker.dataset({'path':str(path)})
+                np.testing.assert_equal(result['values'],[expected])
+
+    def test_spectral_axis_contract_blocks_both_wavelength_tools(self):
+        from fitsviewer_spectra import detect
+        from fitsviewer_spectral_analysis import analyze
+
+        x=np.linspace(4900,5100,101)
+        y=1-.4*np.exp(-.5*((x-5000)/3)**2)
+        params={'region':[4990,5010],'unit':'Angstrom','mc_samples':0}
+        cases=[{'axis_kind':kind,'x_label':'custom axis','x_unit':''}
+               for kind in ('frequency','velocity','energy','wavenumber','sample')]
+        cases.extend({'x_label':label} for label in ('FREQ','VRAD','VOPT','VELO','ENER','WAVN-F2W'))
+        cases.extend({'x_unit':unit} for unit in ('GHz','km s**-1','cm**-1'))
+        for meta in cases:
+            with self.subTest(meta=meta),patch.object(self.worker,'dataset',return_value={'meta':{'spectrum':meta},'x':x,'values':y}):
+                for operation in (detect,analyze):
+                    with self.assertRaisesRegex(ValueError,'wavelength axis'):
+                        operation(self.worker,params)
+        for kind in ('','wavelength'):
+            meta={'axis_kind':kind,'x_label':'text column','x_unit':''}
+            with self.subTest(kind=kind),patch.object(self.worker,'dataset',return_value={'meta':{'spectrum':meta},'x':x,'values':y}):
+                result=analyze(self.worker,params)
+                self.assertEqual(result['measurements']['status'],'ok')
+                self.assertEqual(result['provenance']['interpreted_axis_unit'],'Angstrom')
+                with self.assertRaisesRegex(ValueError,'unit'):
+                    analyze(self.worker,{key:value for key,value in params.items() if key!='unit'})
+
+    def test_gaia_refits_after_fourth_clip_using_final_mask_and_checks_quality(self):
+        import fitsviewer_gaia as gaia
+        from astropy.coordinates import SkyCoord
+        from astropy.wcs import utils
+
+        path,wcs=self.image()
+        xx,yy=np.meshgrid(np.linspace(8,92,6),np.linspace(8,72,6))
+        points=np.column_stack((xx.ravel(),yy.ravel()))
+        project,fit=utils.pixel_to_skycoord,utils.fit_wcs_from_points
+        for point_count,expected_fit_sizes in ((36,[27,26,25,24,23]),(12,[9,8,7,6])):
+            selected=points[::36//point_count]
+            sky=project(selected[:,0],selected[:,1],wcs,origin=0).icrs
+            table=Table({'source_id':np.arange(len(selected)),'ra':sky.ra.deg,'dec':sky.dec.deg})
+            fit_points=[]
+
+            def tracked_fit(xy,reference,**kwargs):
+                fit_points.append(list(zip(*xy)))
+                return fit(xy,reference,**kwargs)
+
+            def force_four_clips(x,y,wcs,**kwargs):
+                if len(fit_points) in (1,2,3,4) and np.shape(x)==(point_count,):
+                    indices={point:i for i,point in enumerate(zip(x,y))}
+                    residual=np.zeros(point_count)
+                    for point in fit_points[0][:len(fit_points)]:
+                        residual[indices[point]]=4.
+                    return SimpleNamespace(separation=lambda _:SimpleNamespace(arcsec=residual))
+                return project(x,y,wcs,**kwargs)
+
+            with self.subTest(point_count=point_count),patch.object(gaia,'reference_table',return_value=(table,'fixture',None)),patch.object(gaia,'detected_points',return_value=selected),patch.object(utils,'fit_wcs_from_points',side_effect=tracked_fit),patch.object(utils,'pixel_to_skycoord',side_effect=force_four_clips):
+                if point_count==12:
+                    with self.assertRaisesRegex(ValueError,'Too few unambiguous stars'):
+                        gaia.solve(self.worker,{'path':str(path)})
+                else:
+                    result=gaia.solve(self.worker,{'path':str(path)})
+            self.assertEqual(list(map(len,fit_points)),expected_fit_sizes)
+            if point_count==12:
+                continue
+            matches=result['matches']
+            keep=np.array([row['used_in_fit'] for row in matches])
+            holdout=np.array([row['validation'] for row in matches])
+            self.assertEqual(result['fit_stars'],int(keep.sum()))
+            self.assertEqual([(row['x'],row['y']) for row in matches if row['used_in_fit']],fit_points[-1])
+            solution=WCS(fits.Header.fromstring(result['solution_header'],sep='\n'))
+            measured=project([row['x'] for row in matches],[row['y'] for row in matches],solution,origin=0)
+            reference=SkyCoord([row['ra_deg'] for row in matches],[row['dec_deg'] for row in matches],unit='deg')
+            residual=measured.separation(reference).arcsec
+            np.testing.assert_allclose(residual,[row['residual_arcsec'] for row in matches],atol=1.e-7)
+            self.assertAlmostEqual(result['rms_arcsec'],np.sqrt(np.mean(residual[keep]**2)),places=7)
+            self.assertAlmostEqual(result['validation_rms_arcsec'],np.sqrt(np.mean(residual[holdout]**2)),places=7)
+            self.assertLess(float(residual[holdout].max()),6.)
+
+    def test_mast_product_pages_keep_parent_uri_and_ignore_current_sky_filter(self):
+        import fitsviewer_archive_geometry as geometry
+
+        fields=[{'name':'parent_obsid','type':'long'},{'name':'productFilename','type':'string'},
+                {'name':'dataURI','type':'string'},{'name':'s_region','type':'string'}]
+        records=[{'parent_obsid':123,'productFilename':'a.fits','dataURI':'mast:HST/product/a.fits'},
+                 {'parent_obsid':123,'productFilename':'b.fits','dataURI':'mast:HST/product/b.fits','s_region':'CIRCLE ICRS 1 2 0.1'},
+                 {'productFilename':'c.fits','dataURI':'mast:HST/product/c.fits'}]
+        requests=[]
+
+        def mast_page(url,*,data,**kwargs):
+            request=json.loads(data['request']);requests.append(request)
+            page=request['page']
+            response={'status':'COMPLETE','fields':fields,'data':records[(page-1)*2:page*2],
+                      'paging':{'page':page,'pagesFiltered':2,'rowsFiltered':3}}
+            return json.dumps(response).encode(),{'encoding':'utf-8'}
+
+        with patch.object(archives,'fetch_bytes',side_effect=mast_page),patch.object(geometry,'image_field',side_effect=AssertionError('unexpected WCS read')),patch.object(geometry,'select_products',side_effect=AssertionError('unexpected footprint selection')):
+            value=archives.search(self.worker,{'service_id':'mast','observation_id':123,'path':'unused.fits','max_rows':2})
+        self.assertEqual([request['page'] for request in requests],[1,2])
+        self.assertTrue(all(request['service']=='Mast.Caom.Products' and request['params']=={'obsid':'123'} for request in requests))
+        self.assertEqual((value['status'],value['coverage_kind'],value['observation_id']),('ok','observation_product_list',123))
+        self.assertEqual(value['rows'],3);self.assertFalse(value['truncated'])
+        self.assertIsNone(value['query_region']);self.assertIsNone(value['spatial_checks'])
+        self.assertEqual([row['observation_id'] for row in value['products']],[123,123,123])
+        self.assertEqual([row['footprint'] for row in value['products']],[None,'CIRCLE ICRS 1 2 0.1',None])
+        for name,product in zip(('a.fits','b.fits','c.fits'),value['products']):
+            self.assertFalse(product['product_query_available'])
+            self.assertEqual(product['download_kind'],'fits')
+            self.assertIn('uri=mast%3AHST%2Fproduct%2F'+name,product['access_url'])
+
+    def test_local_xmatch_caps_before_allocating_neighbors_and_keeps_match_semantics(self):
+        from scipy import spatial
+
+        dense={'ra_deg':[10.]*1000,'dec_deg':[20.]*1000}
+        base_tree=spatial.cKDTree
+        length_queries=[]
+
+        class CountingTree:
+            def __init__(self,xyz):
+                self.tree=base_tree(xyz)
+
+            def query_ball_point(self,xyz,radius,*,return_length=False):
+                if not return_length:
+                    raise AssertionError('oversized request materialized neighbor lists')
+                length_queries.append(len(xyz))
+                return self.tree.query_ball_point(xyz,radius,return_length=True)
+
+        with patch.object(spatial,'cKDTree',CountingTree),self.assertRaisesRegex(ValueError,'200,000 pairs'):
+            self.worker.xmatch({'first':dense,'second':dense})
+        self.assertEqual(len(length_queries),1)
+        first={'ra_deg':[359.9999,np.nan,1.,15.],'dec_deg':[0.,0.,0.,20.]}
+        second={'ra_deg':[0.,359.9998,1.,140.],'dec_deg':[0.,0.,0.,91.]}
+        params={'first':first,'second':second,'strategy':'all'}
+        result=self.worker.xmatch(params)
+        self.assertEqual({(p['first'],p['second'],p['ambiguous']) for p in result['matches']},{(0,0,True),(0,1,True),(2,2,False)})
+        np.testing.assert_allclose([p['distance_arcsec'] for p in result['matches']],[.36,.36,0.],atol=1.e-8)
+        self.assertEqual(result['unmatched_first'],[3])
+        self.assertEqual(result['invalid_first'],[1]);self.assertEqual(result['invalid_second'],[3])
+        self.assertEqual([p['first'] for p in self.worker.xmatch(dict(params,strategy='nearest'))['matches']],[0,2])
+        self.assertEqual(self.worker.xmatch(dict(params,strategy='unmatched'))['matches'],[])
 
     def test_identification_projects_ids_magnitudes_ra_wrap_and_current_override(self):
         from astropy.wcs.utils import pixel_to_skycoord
@@ -299,6 +459,191 @@ class Services(unittest.TestCase):
             result=archives.search(self.worker,{'service_id':'aladin_hips','path':str(path),'use_image_center':True,'ra_deg':1.,'dec_deg':2.,'frame':'fk5'})
         self.assertAlmostEqual(result['query_region']['ra_deg'],359.999,places=9)
         self.assertTrue(fetch.call_args.kwargs['params']['stc'].startswith('Polygon '));self.assertNotIn('RA',fetch.call_args.kwargs['params'])
+
+
+    def test_be22_manual_mast_search_without_image_wcs(self):
+        path=self.path/'without-wcs.fits'
+        fits.PrimaryHDU(np.zeros((20,20))).writeto(path)
+        region={'ra_deg':120.,'dec_deg':-22.,'radius_deg':.1}
+        response={'status':'COMPLETE',
+                  'fields':[{'name':'obs_id','type':'string'},{'name':'s_region','type':'string'}],
+                  'data':[{'obs_id':'manual-observation','s_region':'CIRCLE ICRS 120 -22 0.3'}]}
+        with patch.object(archives,'fetch_bytes',return_value=(json.dumps(response).encode(),{})) as fetch:
+            result=archives.search(self.worker,dict(region,service_id='mast',path=str(path),use_image_center=False))
+        request=json.loads(fetch.call_args.kwargs['data']['request'])
+        self.assertEqual(request['params'],{'ra':120.,'dec':-22.,'radius':.1})
+        self.assertEqual(result['coverage_kind'],'manual_search_region')
+        self.assertEqual(result['query_region'],region)
+        self.assertEqual(result['products'][0]['id'],'manual-observation')
+        self.assertEqual(result['spatial_checks']['overlaps_query'],1)
+
+    def test_be22_manual_mast_tap_fallback_filters_collection_and_keeps_distant_product(self):
+        path,_=self.image()
+        region={'ra_deg':120.,'dec_deg':-22.,'radius_deg':.1}
+        params=dict(region,service_id='mast',path=str(path),use_image_center=False,collection='HST')
+        table=Table({'obs_id':['distant-observation'],'obs_collection':['HST'],
+                     's_region':['CIRCLE ICRS 120 -22 0.3']})
+        unavailable=network.ServiceError('CAOM unavailable','service')
+        with (patch.object(archives,'fetch_bytes',side_effect=unavailable) as primary,
+              patch.object(network,'fetch_bytes',return_value=(votable(table),{})) as fallback):
+            result=archives.search(self.worker,params)
+            adql=fallback.call_args.kwargs['data']['QUERY']
+            self.assertEqual(primary.call_count,1)
+            primary.reset_mock()
+            fallback.reset_mock()
+            for collection in ("HST' OR '1'='1", 'Unknown', 'HST\n', 'HST'+('A'*64), 123):
+                with self.subTest(collection=collection):
+                    with self.assertRaisesRegex(ValueError,'supported TAP collection'):
+                        archives.search(self.worker,dict(params,collection=collection))
+            primary.assert_not_called()
+            fallback.assert_not_called()
+        self.assertIn("INTERSECTS(CIRCLE('ICRS',120.000000000000,-22.000000000000,0.100000000000)",adql)
+        self.assertTrue(adql.endswith("AND obs_collection = 'HST'"))
+        self.assertEqual(result['query'],adql)
+        self.assertEqual(result['coverage_kind'],'manual_search_region')
+        self.assertEqual(result['query_region'],region)
+        self.assertEqual(result['selected_collection'],'HST')
+        self.assertEqual(result['products'][0]['id'],'distant-observation')
+        self.assertEqual(result['products'][0]['coverage'],'service_footprint_cone_query')
+        self.assertEqual(result['spatial_checks']['overlaps_query'],1)
+        self.assertIsNone(result['diagnostics']['area_selection'])
+
+    def test_be22_manual_hips_returns_survey_coverage_for_the_requested_cone(self):
+        path,_=self.image()
+        region={'ra_deg':120.,'dec_deg':-22.,'radius_deg':.1}
+        records=[{'ID':'fixture/hips','obs_title':'Survey coverage','hips_tile_format':'fits'}]
+        with patch.object(archives,'fetch_bytes',return_value=(json.dumps(records).encode(),{})) as fetch:
+            result=archives.search(self.worker,dict(region,service_id='aladin_hips',path=str(path),use_image_center=False))
+        self.assertEqual(fetch.call_args.kwargs['params']['RA'],region['ra_deg'])
+        self.assertEqual(result['coverage_kind'],'manual_search_region')
+        self.assertEqual(result['query_region'],region)
+        self.assertEqual(result['products'][0]['product_type'],'survey coverage metadata')
+        self.assertIsNone(result['products'][0].get('download_kind'))
+
+    def test_be23_gaia_skips_nan_sparse_and_zero_noise_tiles(self):
+        from fitsviewer_gaia import detected_points
+
+        rng=np.random.default_rng(23)
+        data=np.full((64,5900),np.nan)
+        data[:,:250]=rng.normal(100.,1.,(64,250))
+        yy,xx=np.mgrid[:64,:250]
+        stars=[(x,y) for x in (30,85,140,195) for y in (18,44)]
+        for x,y in stars:
+            data[:,:250]+=80.*np.exp(-((xx-x)**2+(yy-y)**2)/3.2)
+        data[8,4300:4308]=np.arange(8)
+        data[:,5872:]=100.
+        path=self.path/'mosaic.fits'
+        fits.PrimaryHDU(data).writeto(path)
+        params={'path':str(path)}
+        image=self.worker.image(params,data=True)
+        diagnostics={}
+        points=detected_points(self.worker,image,params,diagnostics=diagnostics)
+        self.assertEqual(diagnostics['skipped_empty_tiles'],3)
+        for star in stars:
+            self.assertLess(float(np.min(np.linalg.norm(points-star,axis=1))),.25)
+        with self.assertRaisesRegex(ValueError,'Invalid FWHM'):
+            detected_points(self.worker,(path,0,image[2],np.full((64,64),np.nan)),dict(params,fwhm=-1))
+
+    def test_be23_gaia_reads_independent_mask_once_and_slices_each_tile(self):
+        from fitsviewer_gaia import detected_points
+
+        rng=np.random.default_rng(230)
+        data=rng.normal(100.,1.,(64,2080))
+        yy,xx=np.indices(data.shape)
+        stars=[(x,y) for x in (30,85,140,195) for y in (18,44)]+[(2040,40)]
+        masked_star=(2000,22)
+        for x,y in stars+[masked_star]:
+            data+=80.*np.exp(-((xx-x)**2+(yy-y)**2)/3.2)
+        mask=np.zeros(data.shape,dtype=np.uint8)
+        mask[14:31,1992:2009]=1
+        path=self.path/'science.fits'
+        mask_path=self.path/'mask.fits'
+        fits.PrimaryHDU(data).writeto(path)
+        fits.HDUList([fits.PrimaryHDU(),fits.ImageHDU(mask)]).writeto(mask_path)
+        params={'path':str(path),'mask_path':str(mask_path),'mask_hdu':1}
+        image=self.worker.image(params,data=True)
+        before=detected_points(self.worker,image,{'path':str(path)})
+        self.assertLess(float(np.min(np.linalg.norm(before-masked_star,axis=1))),.25)
+        with patch.object(self.worker,'image',wraps=self.worker.image) as read:
+            points=detected_points(self.worker,image,params)
+        read.assert_called_once_with({'path':str(mask_path),'hdu':1},data=True)
+        self.assertGreater(float(np.min(np.linalg.norm(points-masked_star,axis=1))),8.)
+        for star in stars:
+            self.assertLess(float(np.min(np.linalg.norm(points-star,axis=1))),.25)
+        with self.assertRaises(OSError):
+            detected_points(self.worker,image,dict(params,mask_path=str(self.path/'missing.fits')))
+        with self.assertRaisesRegex(ValueError,'No supported two-dimensional image HDU'):
+            detected_points(self.worker,image,dict(params,mask_hdu=9))
+
+
+class HeadlessSessionAndRender(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.object(sys, 'path', [str(ROOT/'jupyter'), *sys.path]):
+            from fitsviewer import scientific
+        cls.scientific = scientific
+
+    def test_validate_session_inspects_the_explicit_hdu_and_rejects_an_invalid_one(self):
+        def core(command, **kwargs):
+            if command[1] == '--validate-view':
+                return SimpleNamespace(returncode=0, stdout=kwargs['input'], stderr=b'')
+            self.assertEqual(command[1:3], ['--inspect-json', str(ROOT/'science.fits')])
+            self.assertEqual(command[3], '--hdu')
+            hdu = int(command[4])
+            if hdu == 3:
+                return SimpleNamespace(returncode=0, stdout=b'{"dataset":{"hdu":3}}', stderr=b'')
+            return SimpleNamespace(returncode=1, stdout=b'', stderr=b'HDU index is out of bounds')
+
+        with patch.object(self.scientific, 'resources', return_value=(ROOT, ROOT/'bin/fitsviewer', ROOT/'web')), \
+                patch.object(self.scientific, 'process_environment', return_value={}), \
+                patch.object(self.scientific.subprocess, 'run', side_effect=core):
+            result = self.scientific.validate_session({'views': [{'path': 'science.fits', 'hdu': 3}]}, ROOT)
+            self.assertTrue(result['validated'])
+            self.assertEqual(result['views'][0]['hdu'], 3)
+            with self.assertRaisesRegex(ValueError, 'requested HDU 99 .*HDU index is out of bounds'):
+                self.scientific.validate_session({'views': [{'path': 'science.fits', 'hdu': 99}]}, ROOT)
+
+    def test_render_uses_saved_spectrum_mapping_with_explicit_cli_overrides(self):
+        from fitsviewer_export import export
+
+        view = {'load_options': {'hdu': 2, 'x_column': 1, 'y_column': 3, 'error_hdu': 4,
+                                 'error_kind': 'variance', 'axis_unit': 'nm'}}
+        validated = {'load_options': {key: value for key, value in view['load_options'].items() if key != 'axis_unit'}}
+        spectrum = {'x_label': 'Wavelength', 'x_unit': 'Angstrom', 'y_label': 'Flux', 'y_unit': 'Jy'}
+        dataset = {'meta': {'hdu': 2, 'spectrum': spectrum}, 'x': np.array([1., 2.]), 'values': np.array([3., 4.])}
+        with tempfile.TemporaryDirectory(prefix='fitsviewer-headless-') as directory:
+            worker = science.Worker(Path(directory)/'cache')
+            self.addCleanup(worker.close)
+            rendered = []
+
+            def render_figure(operation, params, *args):
+                self.assertEqual(operation, 'export')
+                rendered.append(export(worker, params))
+                return rendered[-1]
+
+            for cli, expected in (([], dict(x_column=1, y_column=3, error_hdu=4, axis_unit='nm')),
+                                  (['--x-column', '0', '--error-column', '5', '--axis-unit', 'um'],
+                                   dict(x_column=0, y_column=3, error_column=5, axis_unit='um'))):
+                with self.subTest(cli=cli), patch.dict(science.os.environ, {'FITSVIEWER_CORE_BINARY': 'fixture'}), \
+                        patch.object(self.scientific, 'read_json', return_value=view), \
+                        patch.object(self.scientific, 'binary_json', return_value=json.loads(json.dumps(validated))), \
+                        patch.object(worker, 'dataset', return_value=dataset) as load, \
+                        patch.object(self.scientific, 'worker_call', side_effect=render_figure) as render, \
+                        patch('builtins.print'):
+                    self.scientific.command(['render', 'science.fits', '--view', 'view.json', '--output', 'figure.png',
+                                             '--width', '240', '--height', '240', *cli])
+                    self.assertEqual(render.call_args.args[1]['view']['load_options']['axis_unit'], 'nm')
+                    selected = load.call_args.args[0]
+                    self.assertEqual(selected['hdu'], 2)
+                    self.assertEqual(selected['error_kind'], 'variance')
+                    for key, value in expected.items():
+                        self.assertEqual(selected[key], value)
+                    if cli:
+                        self.assertIsNone(selected.get('error_hdu'))
+                    sidecar = Path(rendered[-1]['provenance']['_path'])
+                    record = json.loads(sidecar.read_text(encoding='utf-8'))
+                    self.assertEqual(record['panels'][0]['spectrum']['x_unit'], expected['axis_unit'])
+                    self.assertEqual(spectrum['x_unit'], 'Angstrom')
 
 
 if __name__=='__main__':unittest.main()

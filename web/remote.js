@@ -89,7 +89,8 @@ export function imageFetchBoundary(base, credential, originalFetch = window.fetc
 
 export function remoteSession(base, bootstrapTicket, ui) {
   let credential = '', instance = '', target = '', fixed = false, downloadOnly = false, current, pending, timer, stopped = false, failures = 0;
-  const status = (text, fallback) => ui.status(text, fallback);
+  // Optional third argument labels the action button; two-argument hosts keep working unchanged.
+  const status = (text, fallback, label) => ui.status(text, fallback, label);
   const t = ui.translate || ((text, values = {}) => text.replace(/\{(\w+)\}/g, (match, name) => Object.hasOwn(values, name) ? String(values[name]) : match));
   async function api(route, data, keepalive = false) {
     const headers = {'Content-Type': 'application/json'};
@@ -148,11 +149,24 @@ export function remoteSession(base, bootstrapTicket, ui) {
     } catch (error) {
       if ([401,403].includes(error.status)) {stopped = true;pending = null;if(ui.started())await ui.close();status(t('Viewing permission ended: {error}. Run fver again for a fresh link.', {error}));return;}
       failures += 1;
-      status(t('Connection interrupted ({failures}/6): {error}. {next}', {failures, error, next: t(failures >= 6 ? 'Run fver again for a fresh link.' : 'Retrying…')}));
+      const text = t('Connection interrupted ({failures}/6): {error}. {next}', {failures, error, next: t(failures >= 6 ? 'Run fver again for a fresh link.' : 'Retrying…')});
+      // After six failures polling stops; offer a manual retry instead of requiring a new link (FE-16).
+      // 连续 6 次失败后停止轮询，提供"重试连接"按钮，点击后重置计数并重新轮询。
+      if (failures >= 6) status(text, async () => retry(), t('Retry connection')); else status(text);
     }
     if (!stopped && failures < 6) timer = setTimeout(tick, failures ? Math.min(8000, 500 * 2 ** failures) : 1000);
   }
+  // Resumes only the network-failure stop. A 401/403 revocation or dispose keeps `stopped` set,
+  // because that credential can never succeed again.
+  // 仅恢复"连续失败停止"；权限失效或 dispose 后不重置 stopped。
+  function retry() {
+    if (stopped || failures < 6) return Promise.resolve();
+    clearTimeout(timer); failures = 0;
+    status(t('Retrying…'));
+    return tick();
+  }
   return {
+    retry,
     token: () => credential,
     async bootstrap() {
       const result = await api('bootstrap', {ticket: bootstrapTicket});

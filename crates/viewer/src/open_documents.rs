@@ -39,6 +39,11 @@ impl FitsApp {
     fn invalidate_document_load(&mut self){
         self.selection.cancel();self.cancel_image_load();let mut pending=self.pending.lock().unwrap();pending.0+=1;pending.1=None;drop(pending);self.loading=false;
     }
+    pub(super) fn cancel_loading(&mut self,ctx:&egui::Context){
+        if !self.loading{return;}
+        self.invalidate_document_load();
+        self.fail_open(ctx,"Loading cancelled".into());
+    }
     pub(super) fn open_path(&mut self,ctx:&egui::Context,path:String,options:LoadOptions,destination:Option<Destination>)->Result<(),String>{
         if path.trim().is_empty(){return Err("Choose a file to open".into());}options.validate()?;
         if self.loading{return Err("Wait for the current load".into());}
@@ -50,7 +55,7 @@ impl FitsApp {
                 if self.image.is_none(){return Err("Open a reference image before adding a layer".into());}
                 if self.loading{return Err("Wait for the current load".into());}
                 // The editable path field may already contain the layer filename.
-                self.path=self.image.as_ref().unwrap().info.path.clone();
+                self.path=self.image.as_ref().unwrap().info.path.clone();self.path_input=self.path.clone();
                 self.sync_pro(ctx);self.pending_layer=Some((path.clone(),options));self.loading=true;self.error.clear();self.load_dataset(ctx,path,options);self.refresh_document_refs(ctx);return Ok(());
             }
             #[cfg(not(feature="pro"))] return Err("New layers require PRO mode".into());
@@ -61,16 +66,16 @@ impl FitsApp {
         let previous=self.image.as_ref().map(|image|image.info.path.clone());
         if destination==Destination::Tab{self.documents.add(path.clone(),options.hdu)?;}
         let _=previous;
-        self.pending_open=Some((destination,path.clone()));self.document_switching=true;self.pending_document=None;
+        self.pending_open=Some((destination,path.clone()));self.document_switching=true;self.pending_document=None;self.initial_request_pending=false;
         self.image=None;self.remote=None;self.texture=None;self.stats=Default::default();self.regions=Default::default();self.tools.histogram=None;
-        self.path=path;self.pending_load_options=Some(options);self.request(ctx,options.hdu);self.refresh_document_refs(ctx);Ok(())
+        self.path=path;self.path_input=self.path.clone();self.pending_load_options=Some(options);self.request(ctx,options.hdu);self.refresh_document_refs(ctx);Ok(())
     }
     pub(super) fn select_document(&mut self,ctx:&egui::Context,index:usize)->Result<(),String>{
         if self.documents.selected==Some(index) && !self.document_switching{return Ok(());}
         self.cache_current();let(path,hdu,mut snapshot)=self.documents.select(index)?;self.invalidate_document_load();self.pending_open=None;self.replace_rollback=None;
         #[cfg(feature="pro")]if let Some(snapshot)=&mut snapshot{if snapshot.image.is_none(){snapshot.image=self.multi.as_ref().and_then(|multi|multi.cached_source(&path,hdu));}}
-        self.document_switching=true;self.pending_document=snapshot.clone();self.pending_view=snapshot.as_ref().map(|s|serde_json::json!({"view":s.view,"apertures":s.regions.apertures}));
-        self.path=path;self.pending_load_options=snapshot.as_ref().map(|s|s.options);
+        self.document_switching=true;self.pending_document=snapshot.clone();self.pending_view=snapshot.as_ref().map(|s|serde_json::json!({"view":s.view,"apertures":s.regions.apertures}));self.initial_request_pending=false;
+        self.path=path;self.path_input=self.path.clone();self.pending_load_options=snapshot.as_ref().map(|s|s.options);
         if let Some(image)=snapshot.and_then(|s|s.image){self.pending_load_options=None;self.replace_shared(ctx,image);}
         else{self.image=None;self.remote=None;self.texture=None;self.regions=Default::default();self.stats=Default::default();self.tools.histogram=None;self.pending_open=Some((Destination::Tab,self.path.clone()));self.request(ctx,hdu);}self.refresh_document_refs(ctx);Ok(())
     }
@@ -112,7 +117,7 @@ impl FitsApp {
     pub(super) fn fail_open(&mut self,ctx:&egui::Context,error:String){
         let opening=self.pending_open.take();self.loading=false;
         if opening.is_some(){
-            if let Some(rollback)=self.replace_rollback.take(){self.path=rollback.image.info.path.clone();self.pending_view=Some(serde_json::json!({"view":rollback.snapshot.view,"apertures":rollback.snapshot.regions.apertures}));self.load_options=rollback.snapshot.options;self.pending_document=Some(rollback.snapshot);
+            if let Some(rollback)=self.replace_rollback.take(){self.path=rollback.image.info.path.clone();self.path_input=self.path.clone();self.pending_view=Some(serde_json::json!({"view":rollback.snapshot.view,"apertures":rollback.snapshot.regions.apertures}));self.load_options=rollback.snapshot.options;self.pending_document=Some(rollback.snapshot);
                 self.abandon_document(ctx,Some(&self.path.clone()));if let Some(manifest)=rollback.manifest{self.accept_remote(manifest);}else{self.accept_shared(rollback.image);}
             }else{self.document_switching=false;self.pending_document=None;self.image=None;self.remote=None;self.texture=None;self.regions=Default::default();}
         }self.error=error;self.refresh_document_refs(ctx);
@@ -196,7 +201,7 @@ impl FitsApp {
     }
     #[test]fn mixed_image_spectrum_tabs_restore_plot_and_uncertainty_mapping(){
         let ctx=egui::Context::default();
-        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec!["wave".into(),"flux".into(),"sigma".into()],x_column:0,y_column:1,error_column:Some(2),error_hdu:None,uncertainty_kind:"sigma".into(),note:String::new()};
+        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec!["wave".into(),"flux".into(),"sigma".into()],x_column:0,y_column:1,error_column:Some(2),error_hdu:None,uncertainty_kind:"sigma".into(),note:String::new(),axis_kind:String::new()};
         let spectrum=FitsImage{info:fitsviewer_core::ImageInfo{path:"spectrum-fixture".into(),hdu:1,width:3,height:1,bitpix:-64,bscale:1.,bzero:0.,blank:None,hdus:vec![],header:String::new(),spectrum:Some(meta)},pixels:RawPixels::F64(vec![1.,2.,3.]),spectrum:Some(fitsviewer_core::SpectrumData{x:vec![4000.,5000.,6000.],error:Some(vec![0.1,0.2,0.3])})};
         let mut app=FitsApp::from_image(spectrum);app.plot.bounds=[4200.,5700.,0.5,4.];app.plot.fit=false;app.cache_current();
         app.documents.add("image-fixture".into(),Some(0)).unwrap();app.document_switching=true;app.abandon_document(&ctx,Some("image-fixture"));
@@ -219,6 +224,28 @@ impl FitsApp {
         let config=app.multi.as_ref().unwrap().configuration();let views=config["views"].as_array().unwrap();let first=views.iter().position(|v|v["path"]==a).unwrap();let second=views.iter().position(|v|v["path"]==b).unwrap();
         app.command(&ctx,json!({"operation":"workspace.select","params":{"index":first}})).unwrap();assert_eq!(app.path,a);assert_eq!(app.documents.len(),2);
         app.command(&ctx,json!({"operation":"workspace.close","params":{"index":second}})).unwrap();assert_eq!(app.path,a);assert_eq!(app.documents.len(),1);std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]fn cancel_loading_restores_previous_document_and_uncommitted_path_does_not_redirect_reload(){
+        let(root,a,b)=files();let ctx=egui::Context::default();
+        let mut app=FitsApp::from_image(fitsviewer_core::load_file_with_options(std::path::Path::new(&a),LoadOptions::default()).unwrap());
+        // FE-01: uncommitted path_input edit must not redirect reload_current away from active image path.
+        app.path_input="/nonexistent/uncommitted.fits".into();
+        app.reload_current(&ctx,Some(0));
+        assert_eq!(app.path,a);assert_eq!(app.path_input,a);
+        finish(&mut app,&ctx);
+        let before_cancel=app.image.as_ref().unwrap().clone();
+        // FE-02: cancelling a replace load restores the previous valid document.
+        app.open_path(&ctx,b,LoadOptions::default(),Some(Destination::Replace)).unwrap();
+        assert!(app.loading);
+        app.cancel_loading(&ctx);
+        assert!(!app.loading);
+        assert_eq!(app.path,a);
+        assert!(Arc::ptr_eq(&before_cancel,app.image.as_ref().unwrap()));
+        assert_eq!(app.error,"Loading cancelled");
+        // FE-03: empty FitsApp does not mark initial_request_pending.
+        let empty=FitsApp::new(String::new(),None,String::new(),None);
+        assert!(!empty.initial_request_pending);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

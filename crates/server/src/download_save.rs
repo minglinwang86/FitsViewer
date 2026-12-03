@@ -1,6 +1,6 @@
 //! Persist only an owned, host-validated FITS beside an explicitly selected source.
 //! 仅宿主提交：唯一安全文件名、原子不覆盖，用户保存文件不进入 artifact 回收表。
-use std::{fs::{File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Mutex,atomic::{AtomicBool,Ordering}}};
+use std::{fs::{File,OpenOptions},io::{Read,Seek,Write},path::{Path,PathBuf},sync::{Mutex,atomic::{AtomicBool,Ordering}}};
 use crate::remote_sources::Identity;
 
 const LIMIT:u64=512*1024*1024;
@@ -67,11 +67,9 @@ fn save_named(artifact:&Path,source:&Path,cache:&Path,stop:&SaveControl,name:&st
     let identity=Identity::of(&input)?;
     let length=input.metadata().map_err(|e|e.to_string())?.len();
     if length==0 || length>LIMIT{return Err("FITS save exceeds the 512 MiB limit or is empty".into());}
-    let mut signature=[0;80];input.read_exact(&mut signature).map_err(|_|"Download is not a FITS product")?;
-    if !signature.starts_with(b"SIMPLE  =") || length%2880!=0{return Err("Only a validated FITS product can be saved and added".into());}
-    // Parse in the shared core as well: UI kind/validated flags are never authority.
-    // 必须由宿主重新解析 FITS 头，不相信客户端声明的 kind/validated 标志。
-    fitsviewer_core::load_header(&artifact,0).map_err(|e|format!("Download is not a supported FITS product: {e}"))?;
+    // Validate the same opened handle that supplies the persistent copy.
+    fitsviewer_core::validate_fits_file(&mut input).map_err(|e|format!("Download is not a supported FITS product: {e}"))?;
+    input.rewind().map_err(|error|error.to_string())?;
     unchanged(&artifact,&identity)?;
     if !source.is_absolute(){return Ok(Saved::ArtifactOnly("No persistent original source directory; opening the temporary FITS result".into()));}
     let source=source.canonicalize().map_err(|_|"Original source is no longer available")?;
@@ -85,12 +83,11 @@ fn save_named(artifact:&Path,source:&Path,cache:&Path,stop:&SaveControl,name:&st
     };
     // Only a successful create_new gives this operation cleanup ownership.
     // 创建失败绝不能删除碰巧已存在的路径；清理守卫只在成功创建后建立。
-    output.write_all(&signature).map_err(|e|e.to_string())?;
-    let mut bytes=80u64;let mut buffer=[0;1024*1024];
+    let mut bytes=0u64;let mut buffer=[0;1024*1024];
     loop {cancelled(stop)?;let count=input.read(&mut buffer).map_err(|e|e.to_string())?;if count==0{break;}
         bytes+=count as u64;if bytes>LIMIT{return Err("FITS save exceeded the 512 MiB limit".into());}
         output.write_all(&buffer[..count]).map_err(|e|e.to_string())?;
-        #[cfg(test)] if bytes==80+count as u64{stop.pause(TestPhase::Copying);}
+        #[cfg(test)] if bytes==count as u64{let _=output.sync_data();stop.pause(TestPhase::Copying);}
     }
     output.sync_all().map_err(|e|e.to_string())?;drop(output);
     unchanged(&artifact,&identity)?;unchanged(&source,&original_id)?;
@@ -122,6 +119,43 @@ mod tests {
     #[test]fn unique_atomic_save_preserves_inputs_and_survives_cache_cleanup(){let(root,source,artifact)=fixture();let expected=std::fs::read(&source).unwrap();let stop=SaveControl::new(false);let Saved::File(saved)=save(&artifact,&source,&root.join("cache"),&stop).unwrap()else{panic!()};assert!(!stop.request_cancel());assert_eq!(std::fs::read(&saved).unwrap(),fits());assert_eq!(std::fs::read(&source).unwrap(),expected);std::fs::remove_dir_all(root.join("cache")).unwrap();assert!(saved.is_file());assert_eq!(std::fs::read_dir(&root).unwrap().count(),2);std::fs::remove_dir_all(root).unwrap();}
     #[test]fn collisions_never_overwrite_and_leave_no_part(){let(root,source,artifact)=fixture();let target=root.join("existing.fits");std::fs::write(&target,b"keep user data").unwrap();assert!(matches!(save_named(&artifact,&source,&root.join("cache"),&SaveControl::new(false),"existing.fits").unwrap(),Saved::ArtifactOnly(_)));assert_eq!(std::fs::read(target).unwrap(),b"keep user data");assert!(!std::fs::read_dir(&root).unwrap().flatten().any(|e|e.file_name().to_string_lossy().ends_with(".part")));std::fs::remove_dir_all(root).unwrap();}
     #[test]fn arbitrary_owned_artifacts_are_not_fits(){let(root,source,artifact)=fixture();std::fs::write(&artifact,b"<html>not FITS</html>").unwrap();assert!(save(&artifact,&source,&root.join("cache"),&SaveControl::new(false)).is_err());std::fs::remove_dir_all(root).unwrap();}
+    #[test]
+    fn aligned_truncation_in_any_hdu_blocks_persistent_download() {
+        let (root, source, artifact) = fixture();
+        let cache = root.join("cache");
+        let mut primary = vec![b' '; 2880];
+        let mut extension = vec![b' '; 2880];
+        for (header, first) in [
+            (&mut primary, "SIMPLE  = T"),
+            (&mut extension, "XTENSION= 'IMAGE   '"),
+        ] {
+            for (index, card) in [
+                first, "BITPIX  = 16", "NAXIS   = 1", "NAXIS1  = 1600", "PCOUNT  = 0", "GCOUNT  = 1", "END",
+            ].iter().enumerate() {
+                header[index * 80..index * 80 + card.len()].copy_from_slice(card.as_bytes());
+            }
+        }
+        // A 3200-byte array spans two FITS blocks. Supply one block only.
+        primary.resize(2 * 2880, 0);
+        std::fs::write(&artifact, &primary).unwrap();
+        let result = save(&artifact, &source, &cache, &SaveControl::new(false));
+        assert!(matches!(result, Err(error) if error.contains("HDU 0 has truncated FITS data")));
+
+        primary.resize(3 * 2880, 0);
+        primary.extend(extension);
+        primary.resize(5 * 2880, 0);
+        std::fs::write(&artifact, &primary).unwrap();
+        let result = save(&artifact, &source, &cache, &SaveControl::new(false));
+        assert!(matches!(result, Err(error) if error.contains("HDU 1 has truncated FITS data")));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+
+        primary.resize(6 * 2880, 0);
+        std::fs::write(&artifact, &primary).unwrap();
+        let result = save(&artifact, &source, &cache, &SaveControl::new(false)).unwrap();
+        let Saved::File(saved) = result else { panic!("valid FITS should be saved"); };
+        assert_eq!(std::fs::read(saved).unwrap(), primary);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]fn failed_temporary_creation_never_removes_an_existing_file(){
         let(root,_,_)=fixture();let existing=root.join("occupied.part");std::fs::write(&existing,b"existing user file").unwrap();
         assert!(create_temporary(existing.clone()).is_err());assert_eq!(std::fs::read(existing).unwrap(),b"existing user file");std::fs::remove_dir_all(root).unwrap();

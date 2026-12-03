@@ -30,7 +30,7 @@ MAX_JOB_RESULT=32*1024*1024
 MAX_TERMINAL_BYTES=32*1024*1024
 MAX_TERMINALS=32
 MAX_CONSUMED_JOBS=128
-JOB_IDENTITY_FIELDS=['owner','operation','document_generation','gaia_generation','science_role','role_epoch']
+JOB_IDENTITY_FIELDS=['owner','operation','document_generation','gaia_generation','science_role','role_epoch','legacy']
 
 def clean(value):
     if isinstance(value,dict):return {str(k):clean(v) for k,v in value.items()}
@@ -71,6 +71,53 @@ def preview_values(values):
         if isinstance(item,(str,bytes)):return str(item)[:2048]
         return clean(item)
     return [value(item) for item in values]
+
+class ImageRead(tuple):
+    """Keep the four-value image result and its optional HDU-backed WCS."""
+
+    def __new__(cls,path,hdu,header,array,wcs):
+        image=super().__new__(cls,(path,hdu,header,array))
+        image.wcs=wcs
+        return image
+
+
+def image_wcs(image):
+    from astropy.wcs import WCS
+    model=getattr(image,'wcs',None)
+    return model if model is not None else WCS(image[2],naxis=2).celestial
+
+
+def lookup_wcs(header,hdus,selected):
+    lookups=[]
+    for axis in (1,2):
+        for keyword,attribute,extension,record in (
+            (f'CPDIS{axis}',f'cpdis{axis}','WCSDVARR',f'DP{axis}'),
+            (f'D2IMDIS{axis}',f'det2im{axis}','D2IMARR',f'D2IM{axis}'),
+        ):
+            if str(header.get(keyword,'')).strip().lower()=='lookup':
+                lookups.append((keyword,attribute,extension,header.get(record+'.EXTVER',1)))
+    if 'AXISCORR' in header:
+        lookups.append(('AXISCORR',f"det2im{header['AXISCORR']}",'D2IMARR',1))
+    if not lookups:return None
+
+    import numpy as np
+    from astropy.wcs import WCS
+    references=', '.join(f'{keyword} -> {extension} EXTVER {version}'
+                         for keyword,_,extension,version in lookups)
+    try:
+        model=WCS(header,fobj=hdus,naxis=2).celestial
+        for keyword,attribute,extension,version in lookups:
+            table=getattr(model,attribute,None)
+            if table is None:
+                raise ValueError(f'{keyword} has no usable {extension} EXTVER {version} lookup table')
+            if (not table.data.size or not np.isfinite(table.data).all()
+                    or not np.isfinite([table.crpix,table.crval,table.cdelt]).all()
+                    or 0 in table.cdelt):
+                raise ValueError(f'{extension} EXTVER {version} has invalid lookup samples or grid')
+    except Exception as error:
+        raise ValueError(f'Cannot load WCS distortion lookup for image HDU {selected} ({references}): {error}') from error
+    return model
+
 
 class Worker:
     def __init__(self,cache):
@@ -116,7 +163,7 @@ class Worker:
             if now-job['created']>=900 and not future.done():job['cancel'].set();future.cancel()
             if not future.done():continue
             try:
-                if future.cancelled() or job['cancel'].is_set():
+                if future.cancelled():
                     response={'state':'cancelled'}
                     self.discard_artifacts(lambda key:self.artifact_jobs.get(key)==identifier)
                 else:response={'state':'completed','result':future.result()}
@@ -133,7 +180,7 @@ class Worker:
                 self.discard_artifacts(lambda key:self.artifact_jobs.get(key)==identifier)
                 continue
             terminal={key:job.get(key) for key in JOB_IDENTITY_FIELDS}
-            terminal.update(payload=bytes(payload),created=now)
+            terminal.update(payload=bytes(payload),created=now,state=response['state'])
             self.terminals[identifier]=terminal;self.terminal_bytes+=len(payload)
         for identifier,job in list(self.terminals.items()):
             if now-job['created']>=900:self.forget_terminal(identifier,'expired')
@@ -142,8 +189,15 @@ class Worker:
 
     def owned_job(self,identifier):
         job=self.jobs.get(identifier) or self.terminals.get(identifier) or self.consumed_jobs.get(identifier)
-        if job is None:raise ValueError('Job is unavailable')
+        if job is None:
+            error=ValueError('Job is unavailable')
+            error.category='job_unavailable'
+            raise error
         if job['owner']!=self.scope.owner:raise ValueError('Job belongs to a different viewer session')
+        if not (job['legacy'] and self.scope.legacy_poll):
+            fields=['document_generation','gaia_generation','science_role','role_epoch']
+            if any(job[field]!=getattr(self.scope,field) for field in fields):
+                raise ValueError('Job belongs to a different document or scientific role lease')
         return job
 
     def capabilities(self,params):
@@ -159,21 +213,24 @@ class Worker:
     def image(self,params,data=False):
         require('numpy','astropy')
         from astropy.io import fits
+        from fitsviewer_wcs import overlay
         path=bounded_path(params['path']);selected=params.get('hdu')
+        view=params.get('view') if isinstance(params.get('view'),dict) else {}
+        override=params.get('wcs_override',view.get('wcs_override'))
         with fits.open(path,memmap=False,lazy_load_hdus=True) as hdus:
             if selected is None:selected=next((i for i,h in enumerate(hdus) if len(getattr(h,'shape',()) or ())==2 and not isinstance(h,fits.BinTableHDU)),None)
             if selected is None or not 0<=int(selected)<len(hdus):raise ValueError('No supported two-dimensional image HDU')
             hdu=hdus[int(selected)]
             if len(hdu.shape or ())!=2:raise ValueError('This tool needs a two-dimensional image')
             if math.prod(hdu.shape)>32*1024*1024:raise ValueError('Image exceeds 32 Mi pixels')
-            header=hdu.header.copy();array=hdu.data.astype('float64') if data and not os.environ.get('FITSVIEWER_CORE_BINARY') else None
+            header=overlay(hdu.header.copy(),override)
+            if override is not None:header.pop('AXISCORR',None)
+            wcs=lookup_wcs(header,hdus,selected)
+            array=hdu.data.astype('float64') if data and not os.environ.get('FITSVIEWER_CORE_BINARY') else None
         if data and os.environ.get('FITSVIEWER_CORE_BINARY'):
             dataset=self.dataset(dict(params,hdu=int(selected)));array=dataset['values']
             if array.ndim!=2:raise ValueError('This tool needs a two-dimensional image')
-        from fitsviewer_wcs import overlay
-        view=params.get('view') if isinstance(params.get('view'),dict) else {}
-        header=overlay(header,params.get('wcs_override',view.get('wcs_override')))
-        return path,int(selected),header,array
+        return ImageRead(path,int(selected),header,array,wcs)
 
     def dataset(self,params):
         """Use the same fitsrs packet as GUI/HTTP when the core executable is available."""
@@ -221,25 +278,72 @@ class Worker:
         if length>8*1024*1024 or len(packet)<4+length:raise ValueError('Invalid core packet metadata length')
         meta=json.loads(packet[4:4+length]);count=meta['width']*meta['height'];bp=meta['bitpix'];dtype={8:'u1',16:'<i2',32:'<i4',64:'<i8',-32:'<f4',-64:'<f8'}[bp]
         if not 0<count<=32*1024*1024:raise ValueError('Core packet dimensions exceed the sample limit')
-        size=abs(bp)//8;raw=np.frombuffer(packet,dtype=dtype,count=count,offset=4+length);values=raw.astype('float64');valid=np.isfinite(values)
-        if bp>0 and meta.get('blank') is not None:valid&=raw!=meta['blank']
-        values*=meta['bscale'];values+=meta['bzero'];values[~valid]=np.nan
+        size=abs(bp)//8
+        raw=np.frombuffer(packet,dtype=dtype,count=count,offset=4+length)
+        values=self._physical_pixels(raw,meta,np)
         result={'meta':meta,'values':values.reshape(meta['height'],meta['width'])}
         if meta.get('spectrum'):
             result['values']=values;result['x']=np.frombuffer(packet,dtype='<f8',count=count,offset=4+length+count*size).copy()
             if meta['spectrum'].get('error_column') is not None or meta['spectrum'].get('error_hdu') is not None:result['error']=np.frombuffer(packet,dtype='<f8',count=count,offset=4+length+count*size+count*8).copy()
         return result
 
+    def _physical_pixels(self,raw,meta,np):
+        scale,zero=meta['bscale'],meta['bzero']
+        bitpix=meta['bitpix']
+        integers=None
+        if bitpix==64:
+            from decimal import Decimal, InvalidOperation
+
+            # The packet's float metadata can round large FITS integers.
+            # Use the original decimal cards when supplied by the core.
+            cards={line[:8].strip():line[10:].split('/',1)[0].strip()
+                   for line in meta.get('header','').splitlines()
+                   if line[:8].strip() in ('BSCALE','BZERO') and line[8:9]=='='}
+            try:
+                coefficients=[Decimal(cards[key].replace('D','E').replace('d','e')) if key in cards else Decimal(value)
+                              for key,value in (('BSCALE',scale),('BZERO',zero))]
+                if all(value.is_finite() and -(1<<127)<=value<(1<<127)
+                       and value==value.to_integral_value() for value in coefficients):
+                    integers=tuple(map(int,coefficients))
+            except InvalidOperation:
+                pass
+        if integers is None:
+            with np.errstate(over='ignore',invalid='ignore'):
+                values=raw.astype('float64')
+                values*=scale
+                values+=zero
+        else:
+            factor,offset=integers
+            if factor==1 and offset==1<<63:
+                # Flip the sign bit to form the exact FITS unsigned integer.
+                values=(raw.view('<u8')^np.uint64(1<<63)).astype('float64')
+            else:
+                lower,upper=-(1<<63),(1<<63)-1
+                products=[int(raw.min())*factor,int(raw.max())*factor]
+                if all(lower<=number<=upper for number in
+                       (factor,offset,*products,*(product+offset for product in products))):
+                    values=(raw*factor+offset).astype('float64')
+                else:
+                    values=np.empty(len(raw),dtype='float64')
+                    for start in range(0,len(raw),65536):
+                        self.check_cancelled()
+                        block=raw[start:start+65536]
+                        values[start:start+len(block)]=np.fromiter(
+                            (float(int(pixel)*factor+offset) for pixel in block),dtype='float64',count=len(block))
+        if bitpix>0 and meta.get('blank') is not None:
+            values[raw==meta['blank']]=np.nan
+        values[~np.isfinite(values)]=np.nan
+        return values
+
     def celestial(self,params):
-        from astropy.wcs import WCS
         from fitsviewer_wcs import model_key
         path=bounded_path(params['path']);key=model_key(params,path)
         with self.cache_lock:
             self.check_cancelled()
             cached=self.headers.get(key)
         if cached is None:
-            _,_,header,_=self.image(params)
-            wcs=WCS(header,naxis=2).celestial
+            image=self.image(params)
+            header=image[2];wcs=image_wcs(image)
             if not wcs.has_celestial:raise ValueError('No usable celestial WCS; pixel coordinates remain available')
             if model_key(params,path)!=key:raise ValueError('FITS file changed while preparing WCS; reopen the image')
             cached=(header,wcs)
@@ -377,8 +481,8 @@ class Worker:
     def xmatch(self,params):
         require('numpy','astropy','scipy')
         import numpy as np
-        from astropy.coordinates import SkyCoord,search_around_sky
-        import astropy.units as u
+        from astropy.coordinates import SkyCoord, UnitSphericalRepresentation
+        from scipy.spatial import cKDTree
         first=params['first'];second=params['second'];radius=float(params.get('radius_arcsec',1.))
         if isinstance(first,dict) and first.get('catalogue'):first=self.catalogue(first)['coordinates']
         if isinstance(second,dict) and second.get('catalogue'):second=self.catalogue(second)['coordinates']
@@ -388,9 +492,38 @@ class Worker:
         valid=[np.flatnonzero(np.isfinite(arrays[i])&np.isfinite(arrays[i+1])&(np.abs(arrays[i+1])<=90)) for i in (0,2)]
         a=SkyCoord(arrays[0][valid[0]],arrays[1][valid[0]],unit='deg',frame=first.get('frame','icrs').lower());b=SkyCoord(arrays[2][valid[1]],arrays[3][valid[1]],unit='deg',frame=second.get('frame','icrs').lower())
         if len(a)==0 or len(b)==0:return {'matches':[],'unmatched_first':valid[0].tolist(),'invalid_first':np.flatnonzero(~np.isin(np.arange(len(arrays[0])),valid[0])).tolist(),'geometric_only':True}
-        ia,ib,separation,_=search_around_sky(a,b,radius*u.arcsec)
-        if len(ia)>200000:raise ValueError('Match output exceeds 200,000 pairs; reduce radius/input')
-        counts=np.bincount(ia,minlength=len(a));counts_b=np.bincount(ib,minlength=len(b));pairs=[{'first':int(valid[0][x]),'second':int(valid[1][y]),'distance_arcsec':float(d),'ambiguous':bool(counts[x]>1 or counts_b[y]>1)} for x,y,d in zip(ia,ib,separation.arcsec)]
+        a=a.transform_to(b)
+        first_xyz=a.data.represent_as(UnitSphericalRepresentation).to_cartesian().xyz.value.T
+        second_xyz=b.data.represent_as(UnitSphericalRepresentation).to_cartesian().xyz.value.T
+        tree=cKDTree(second_xyz)
+        chord=2*math.sin(math.radians(radius/3600)/2)
+        total=0
+        counts=np.empty(len(a),dtype=np.intp)
+        batch_size=256
+        # Count without allocating candidate lists, and stop on the first batch
+        # over budget, including when both catalogues contain coincident rows.
+        for start in range(0,len(a),batch_size):
+            self.check_cancelled()
+            batch=first_xyz[start:start+batch_size]
+            lengths=tree.query_ball_point(batch,chord,return_length=True)
+            total+=int(lengths.sum())
+            if total>200000:
+                raise ValueError('Match output exceeds 200,000 pairs; reduce radius/input')
+            counts[start:start+len(batch)]=lengths
+        ia=np.repeat(np.arange(len(a)),counts)
+        ib=np.empty(total,dtype=np.intp)
+        offset=0
+        for start in range(0,len(a),batch_size):
+            self.check_cancelled()
+            batch=first_xyz[start:start+batch_size]
+            if not counts[start:start+len(batch)].any():
+                continue
+            for neighbors in tree.query_ball_point(batch,chord):
+                end=offset+len(neighbors)
+                ib[offset:end]=neighbors
+                offset=end
+        separation=a[ia].separation(b[ib])
+        counts_b=np.bincount(ib,minlength=len(b));pairs=[{'first':int(valid[0][x]),'second':int(valid[1][y]),'distance_arcsec':float(d),'ambiguous':bool(counts[x]>1 or counts_b[y]>1)} for x,y,d in zip(ia,ib,separation.arcsec)]
         pairs.sort(key=lambda p:(p['first'],p['distance_arcsec'],p['second']))
         if params.get('strategy','nearest')=='nearest':
             seen=set();pairs=[p for p in pairs if p['first'] not in seen and not seen.add(p['first'])]
@@ -452,7 +585,8 @@ class Worker:
         from astropy.wcs import WCS
         from astropy.io import fits
         from astropy.wcs.utils import pixel_to_skycoord,skycoord_to_pixel
-        _,hdu,header,data=self.image(params,data=True);source=WCS(header,naxis=2).celestial
+        image=self.image(params,data=True)
+        _,hdu,header,data=image;source=image_wcs(image)
         if not source.has_celestial:raise ValueError('Reprojection requires celestial WCS')
         width=int(params.get('width',512));height=int(params.get('height',512))
         if min(width,height)<2 or max(width,height)>4096 or width*height>16*1024*1024:raise ValueError('Target must be between 2 and 4096 pixels on each side')
@@ -484,17 +618,22 @@ class Worker:
         if operation not in ['artifact_detach','release_document']:require_operation(operation,params)
         self.scope.owner=params.get('_viewer_session','cli')
         self.scope.file_capability=params.get('_file_capability') is True
-        if not isinstance(self.scope.owner,str) or len(self.scope.owner)>128:raise ValueError('Invalid viewer session')
+        if not isinstance(self.scope.owner,str) or not 0<len(self.scope.owner)<=128:raise ValueError('Invalid viewer session')
         generation=params.get('_document_generation',0)
         if isinstance(generation,bool) or not isinstance(generation,int) or not 0<=generation<2**64:raise ValueError('Invalid document generation')
         self.scope.document_generation=generation;self.scope.document_explicit='_document_generation' in params
         gaia_generation=params.get('_gaia_generation')
         if gaia_generation is not None and (isinstance(gaia_generation,bool) or not isinstance(gaia_generation,int) or not 0<=gaia_generation<2**64):raise ValueError('Invalid Gaia generation')
         self.scope.gaia_generation=gaia_generation
-        role=params.get('_science_role','gaia' if operation=='gaia_solve' or (operation=='job_start' and params.get('operation')=='gaia_solve') else 'pro')
+        target=params.get('operation') if operation=='job_start' else operation
+        role=params.get('_science_role','pro')
+        if target in ['dependency_probe','dependency_install']:role='view'
+        if target=='gaia_solve':role='gaia'
         epoch=params.get('_role_epoch')
         if role not in ['pro','gaia','view'] or (epoch is not None and (isinstance(epoch,bool) or not isinstance(epoch,int) or not 0<=epoch<2**64)):raise ValueError('Invalid science role or epoch')
         self.scope.science_role=role;self.scope.role_epoch=epoch
+        self.scope.legacy_poll=self.scope.owner=='cli' and not any(
+            tag in params for tag in ['_viewer_session','_document_generation','_gaia_generation','_role_epoch','_science_role'])
         self.scope.operation=operation
         if operation in ['release_owner','release_pro_owner','release_gaia_owner','release_document']:
             self.reap_jobs()
@@ -540,16 +679,15 @@ class Worker:
             target=params['operation']
             if target not in ['reproject','export','vo_query','vo_download','vo_datalink','archive_search','identify_stars','dependency_probe','dependency_install','rgb','detect_stars','detect_lines','trace_curve','xmatch_cds','gaia_solve','spectral_candidates','spectral_analysis','image_flux_match']:raise ValueError('This operation is not a background job')
             if sum(not job['future'].done() for job in self.jobs.values())>=MAX_JOBS:raise ValueError('Too many queued jobs')
-            options=dict(params.get('params',{}));document=options.get('_document_generation',generation)
-            if isinstance(document,bool) or not isinstance(document,int) or not 0<=document<2**64:raise ValueError('Invalid document generation')
-            job_role=options.get('_science_role',role);job_epoch=options.get('_role_epoch',epoch)
-            if target in ['dependency_probe','dependency_install']:job_role='view'
-            if job_role not in ['pro','gaia','view'] or (job_role=='view' and target not in ['dependency_probe','dependency_install']) or (job_epoch is not None and (isinstance(job_epoch,bool) or not isinstance(job_epoch,int) or not 0<=job_epoch<2**64)):raise ValueError('Invalid science role or epoch')
-            job_gaia=options.get('_gaia_generation',gaia_generation)
-            if job_gaia is not None and (isinstance(job_gaia,bool) or not isinstance(job_gaia,int) or not 0<=job_gaia<2**64):raise ValueError('Invalid Gaia generation')
-            identifier=uuid.uuid4().hex;cancel=threading.Event();job={'cancel':cancel,'created':time.time(),'operation':target,'owner':self.scope.owner,'document_generation':document,'gaia_generation':job_gaia,'science_role':job_role,'role_epoch':job_epoch}
-            options.update(_viewer_session=self.scope.owner,_job_id=identifier,_document_generation=document,_file_capability=self.scope.file_capability)
-            options.update(_science_role=job_role,_role_epoch=job_epoch,_gaia_generation=job_gaia)
+            options=params.get('params',{})
+            if not isinstance(options,dict):raise ValueError('Scientific job params must be an object')
+            if role=='view' and target not in ['dependency_probe','dependency_install']:raise ValueError('Invalid science role')
+            legacy='_viewer_session' not in params and not self.scope.document_explicit and epoch is None and gaia_generation is None
+            identifier=uuid.uuid4().hex;cancel=threading.Event()
+            job={'cancel':cancel,'created':time.time(),'operation':target,'owner':self.scope.owner,
+                 'document_generation':generation,'gaia_generation':gaia_generation,'science_role':role,'role_epoch':epoch,'legacy':legacy}
+            options=dict(options,_viewer_session=self.scope.owner,_job_id=identifier,_document_generation=generation,
+                         _file_capability=self.scope.file_capability,_science_role=role,_role_epoch=epoch,_gaia_generation=gaia_generation)
             job['future']=self.executor.submit(self.run_job,target,options,cancel);self.jobs[identifier]=job
             return {'job_id':identifier,'state':'queued'}
         if operation=='job_status':
@@ -560,11 +698,17 @@ class Worker:
             return {'state':'running' if future.running() else 'queued','cancel_requested':job['cancel'].is_set(),'progress':job.get('progress')}
         if operation=='job_cancel':
             self.reap_jobs();identifier=params['job_id'];job=self.owned_job(identifier)
-            if 'future' in job:job['cancel'].set();job['future'].cancel()
-            elif identifier in self.terminals:
-                self.terminal_bytes-=len(job['payload']);job['payload']=b'{"state":"cancelled"}';self.terminal_bytes+=len(job['payload'])
-                self.discard_artifacts(lambda key:self.artifact_jobs.get(key)==identifier)
-            return {'cancel_requested':True}
+            if identifier in self.terminals:return {'state':job['state'],'cancel_requested':False}
+            if identifier in self.consumed_jobs:return {'state':'consumed','reason':job['reason'],'cancel_requested':False}
+            future=job['future']
+            if future.done():
+                # The worker may finish between harvesting and looking up the job.
+                self.reap_jobs()
+                job=self.owned_job(identifier)
+                return {'state':job.get('state','consumed'),'cancel_requested':False}
+            job['cancel'].set()
+            future.cancel()
+            return {'state':'running' if future.running() else 'queued','cancel_requested':True}
         if operation in ['capabilities','wcs','view_link','sky_point','catalogue','xmatch']:return getattr(self,operation)(params)
         if operation in ['dependency_probe','dependency_install']:
             from fitsviewer_environment import probe,install

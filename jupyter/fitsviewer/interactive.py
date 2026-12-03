@@ -98,8 +98,9 @@ class ViewerClient:
             None if data is None else json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8"),
             self._headers,
         )
+        timeout = self.request_timeout if timeout is None else min(self.request_timeout, max(.001, timeout))
         try:
-            with self._opener.open(request, timeout=timeout or self.request_timeout) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 body = response.read(1_048_577)
         except urllib.error.HTTPError as error:
             # Do not echo untrusted server HTML, URLs or authentication data.
@@ -293,8 +294,9 @@ class Selection:
         self._snapshot = value
         return value
 
-    def poll(self):
-        return self._accept(self._client._request("selection?" + urllib.parse.urlencode({"id": self.id})))
+    def poll(self, *, timeout=None):
+        route = "selection?" + urllib.parse.urlencode({"id": self.id})
+        return self._accept(self._client._request(route, timeout=timeout))
 
     def configure(self, *, view=None, prompt=None, markers=None):
         """Update the limited selection presentation contract; never modify pixels."""
@@ -304,8 +306,18 @@ class Selection:
                 data[key] = value
         return self._accept(self._client._request("selection", data))
 
-    def cancel(self):
-        return self._accept(self._client._request("selection", {"action": "cancel", "id": self.id}))
+    def cancel(self, *, timeout=None):
+        return self._accept(self._client._request("selection", {"action": "cancel", "id": self.id}, timeout=timeout))
+
+    def _cancel_after_wait(self):
+        try:
+            if self._snapshot["status"] not in TERMINAL:
+                self.cancel(timeout=.5)
+        except (Exception, KeyboardInterrupt):
+            # Preserve the wait outcome if cancellation fails, even on a second interrupt.
+            return None
+        if self._snapshot["status"] == "completed":
+            return self._result()
 
     def open_browser(self):
         parsed = urllib.parse.urlsplit(self.url)
@@ -340,16 +352,24 @@ class Selection:
                     return result
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    self.cancel()
-                    if self._snapshot["status"] == "completed":
-                        return self._result()
-                    raise SelectionTimeout("Selection wait timed out and cancellation was requested")
-                self.poll()
+                    break
+                try:
+                    self.poll(timeout=remaining)
+                except SelectionError:
+                    if time.monotonic() < deadline:
+                        raise
+                    break
                 if self._snapshot["status"] not in TERMINAL:
                     time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
         except KeyboardInterrupt:
-            self.cancel()
+            result = self._cancel_after_wait()
+            if result is not None:
+                return result
             raise
+        result = self._cancel_after_wait()
+        if result is not None:
+            return result
+        raise SelectionTimeout("Selection wait timed out")
 
 
 __all__ = ["ViewerClient", "Selection", "SelectionResult", "Source", "SelectionError", "SelectionCancelled", "SelectionTimeout", "SelectionChanged"]

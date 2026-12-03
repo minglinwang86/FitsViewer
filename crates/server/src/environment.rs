@@ -4,9 +4,9 @@ use serde_json::{json,Value};
 use std::{io::Read,path::{Path,PathBuf},process::{Command,Stdio},time::{Duration,Instant}};
 
 pub fn probe(python:&Path)->Result<Value,String>{
-    let script="import json,sys,pathlib; p=pathlib.Path(sys.prefix); print(json.dumps({'python':sys.executable,'executable':sys.executable,'prefix':sys.prefix,'environment':p.name,'python_version':sys.version.split()[0]},ensure_ascii=False))";
+    let script="import json,sys,pathlib; p=pathlib.Path(sys.prefix); print(json.dumps({'python':sys.executable,'executable':sys.executable,'prefix':sys.prefix,'environment':p.name,'python_version':sys.version.split()[0]},ensure_ascii=True))";
     let mut command=Command::new(python);
-    command.args(["-I","-c",script]).env("PYTHONIOENCODING","utf-8").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.args(["-I","-c",script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child,mut tree,_owner)=crate::science_process::spawn(command).map_err(|e|format!("Cannot inspect Python interpreter: {e}"))?;
     let stdout=child.stdout.take().ok_or("Python probe stdout unavailable")?;
     let stderr=child.stderr.take().ok_or("Python probe stderr unavailable")?;
@@ -26,8 +26,11 @@ pub fn probe(python:&Path)->Result<Value,String>{
 
 pub fn candidates(current:&Path)->Value{
     let mut paths=vec![current.to_path_buf()];
-    for key in ["FITSVIEWER_PYTHON","CONDA_PREFIX","VIRTUAL_ENV"]{
-        if let Some(path)=std::env::var_os(key){let path=PathBuf::from(path);paths.push(if key=="FITSVIEWER_PYTHON"{path}else{interpreter(&path)});}
+    for key in ["FITSVIEWER_PYTHON","FITSVIEWER_DEFAULT_PYTHON"] {
+        if let Some(path)=std::env::var_os(key){paths.push(PathBuf::from(path));}
+    }
+    for key in ["CONDA_PREFIX","VIRTUAL_ENV"] {
+        if let Some(path)=std::env::var_os(key){paths.push(interpreter(Path::new(&path)));}
     }
     if let Some(path)=std::env::var_os("PATH"){
         for root in std::env::split_paths(&path).take(128){for name in if cfg!(windows){vec!["python.exe","python3.exe"]}else{vec!["python3","python"]}{paths.push(root.join(name));}}

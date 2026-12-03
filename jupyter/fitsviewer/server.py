@@ -12,6 +12,9 @@ from jupyter_server.utils import url_path_join
 from tornado.web import authenticated
 
 _serverapp = None
+PROXY_PACKAGE = "jupyter-server-proxy"
+PROXY_VERSIONS = ">=4.4,<5"
+PROXY_REQUIREMENT = PROXY_PACKAGE + PROXY_VERSIONS
 
 
 class ViewerSettingsHandler(APIHandler):
@@ -56,17 +59,32 @@ def _command(port, base_url):
             "--supervisor-pid", str(os.getpid())]
 
 
+def validate_server_extension(name):
+    """Use Jupyter's validation to import and check the declared loader."""
+    from jupyter_server.extension.manager import ExtensionPackage
+    try:
+        extension = ExtensionPackage(name=name, enabled=True)
+        if not extension.extension_points or not extension.validate():
+            raise ValueError("no valid Jupyter Server extension point")
+    except Exception as error:
+        raise RuntimeError(f"{name} server extension is unusable: {error}") from error
+
+
+def require_proxy():
+    """Require the same importable proxy for installation, status and startup."""
+    from packaging.specifiers import SpecifierSet
+    try:
+        proxy_version = version(PROXY_PACKAGE)
+    except PackageNotFoundError as error:
+        raise RuntimeError(f"FitsViewer Jupyter integration requires {PROXY_REQUIREMENT}; install the Jupyter extra and restart Jupyter.") from error
+    if not SpecifierSet(PROXY_VERSIONS).contains(proxy_version):
+        raise RuntimeError(f"FitsViewer Jupyter integration requires {PROXY_REQUIREMENT}; found {proxy_version}. Update it and restart Jupyter.")
+    validate_server_extension("jupyter_server_proxy")
+
+
 def setup_server():
     """Jupyter Server Proxy starts the packaged viewer on demand with matching roots."""
-    # Fail closed on unsupported integrations; never restore an unauthenticated backend.
-    # 只允许受支持的私有请求头 hook；旧环境明确报错，不降级为空密钥模式。
-    from packaging.version import Version
-    try:
-        proxy_version=version("jupyter-server-proxy")
-    except PackageNotFoundError as error:
-        raise RuntimeError("FitsViewer Jupyter integration requires jupyter-server-proxy>=4.4,<5; install the Jupyter extra and restart Jupyter.") from error
-    if not Version("4.4") <= Version(proxy_version) < Version("5"):
-        raise RuntimeError(f"FitsViewer Jupyter integration requires jupyter-server-proxy>=4.4,<5; found {proxy_version}. Update it and restart Jupyter.")
+    require_proxy()
     _, _, web = resources()
     backend_token=secrets.token_urlsafe(32)
     def environment():

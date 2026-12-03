@@ -40,5 +40,10 @@ def runtime_dir():
 def process_environment():
     """Environment shared by the CLI and the Jupyter-supervised Rust process."""
     root, _, _ = resources()
-    return {"FITSVIEWER_HOME": str(root), "FITSVIEWER_RUNTIME_DIR": str(runtime_dir()),
-            "FITSVIEWER_PYTHON": os.environ.get("FITSVIEWER_PYTHON") or sys.executable}
+    environment = {"FITSVIEWER_HOME": str(root), "FITSVIEWER_RUNTIME_DIR": str(runtime_dir())}
+    override = os.environ.get("FITSVIEWER_PYTHON")
+    if override:
+        environment["FITSVIEWER_PYTHON"] = override
+    else:
+        environment["FITSVIEWER_DEFAULT_PYTHON"] = sys.executable
+    return environment

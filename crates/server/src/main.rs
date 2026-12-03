@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex,atomic::{AtomicUsize,Ordering}},
+    sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, SystemTime},
 };
 
@@ -330,7 +330,14 @@ fn claim_image(state:&AppState,headers:&HeaderMap,q:&ImageQuery)->Result<(),(Sta
         state.science.claim(id,&owner,q.generation).map_err(|error|(StatusCode::CONFLICT,error))?;
     }Ok(())
 }
-fn image_lease(state:&AppState,headers:&HeaderMap,path:&str)->Result<Option<remote_broker::ReadLease>,(StatusCode,String)>{if let Some(token)=scoped(state,headers){state.broker.lock().unwrap().image_lease(token,path)}else{Ok(None)}}
+fn image_source(state:&AppState,headers:&HeaderMap,query:&ImageQuery)->Result<(PathBuf,Option<remote_broker::ReadLease>),(StatusCode,String)>{
+    if let Some(token)=scoped(state,headers){
+        if let Some(lease)=state.broker.lock().unwrap().image_lease(token,&query.path,query.session.as_deref(),query.generation)?{
+            return Ok((PathBuf::from(&query.path),Some(lease)));
+        }
+    }
+    Ok((resolve_for(state,headers,&query.path)?,None))
+}
 fn stable_source(lease:&Option<remote_broker::ReadLease>)->Result<Option<Arc<remote_sources::Source>>,String>{lease.as_ref().map(remote_broker::ReadLease::prepare).transpose()}
 fn replace_names(value:&mut serde_json::Value,names:&[(String,String)]){match value{serde_json::Value::String(path)=>{if let Some((_,to))=names.iter().find(|(from,_)|from==path){*path=to.clone();}},serde_json::Value::Object(map)=>for value in map.values_mut(){replace_names(value,names);},serde_json::Value::Array(values)=>for value in values{replace_names(value,names);},_=>{}}}
 async fn compensate_scoped(state:&AppState,lifecycle:&serde_json::Value,starting:bool,value:Option<&serde_json::Value>){
@@ -339,10 +346,22 @@ async fn compensate_scoped(state:&AppState,lifecycle:&serde_json::Value,starting
     let _=tokio::task::spawn_blocking(move||{if let Some(job)=job{let mut cancel=tags.clone();cancel["job_id"]=job.into();if bridge.call("job_cancel",cancel).is_ok(){return;}}let _=bridge.call("release_document",tags);}).await;
 }
 fn artifact_result(value:&serde_json::Value)->bool{match value{serde_json::Value::Object(map)=>map.contains_key("artifact_id") || map.values().any(artifact_result),serde_json::Value::Array(values)=>values.iter().any(artifact_result),_=>false}}
-static SCOPED_IO:AtomicUsize=AtomicUsize::new(0);
-struct ScopedIo;
-impl Drop for ScopedIo{fn drop(&mut self){SCOPED_IO.fetch_sub(1,Ordering::AcqRel);}}
-fn scoped_io(state:&AppState,headers:&HeaderMap)->Result<Option<ScopedIo>,(StatusCode,String)>{if scoped(state,headers).is_none(){return Ok(None);}SCOPED_IO.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<16).then_some(n+1)).map_err(|_|(StatusCode::TOO_MANY_REQUESTS,"Remote source/image queue has 16 active reads; retry shortly".into()))?;Ok(Some(ScopedIo))}
+static SCOPED_IO: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
+
+fn scoped_io(state:&AppState,headers:&HeaderMap)->Result<Option<tokio::sync::OwnedSemaphorePermit>,(StatusCode,String)>{
+    if scoped(state,headers).is_none(){return Ok(None);}
+    SCOPED_IO.clone().try_acquire_owned().map(Some)
+        .map_err(|_|(StatusCode::TOO_MANY_REQUESTS,"Remote source/image queue has 16 active reads; retry shortly".into()))
+}
+
+struct CancelImageOnDrop(Arc<AtomicBool>);
+impl Drop for CancelImageOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn resolve(state: &AppState, path: &str) -> Result<PathBuf, (StatusCode, String)> {
     if let Some(id)=path.strip_prefix("artifact:"){return state.science.artifact(id).map_err(|e|(StatusCode::NOT_FOUND,e));}
     let p = Path::new(path);
@@ -387,9 +406,13 @@ async fn image(
         Err(error) => return error.into_response(),
     };
     if let Err(error)=claim_image(&state,&headers,&q){return error.into_response();}
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelImageOnDrop(cancelled.clone());
     let result = tokio::task::spawn_blocking(move || {
+        remote_data::check_cancelled(&cancelled)?;
         let options=fitsviewer_core::LoadOptions {hdu:q.hdu,x_column:q.xcol,y_column:q.ycol,error_column:q.ecol,error_hdu:q.ehdu,error_kind:fitsviewer_core::ErrorKind::parse(q.ekind.as_deref().unwrap_or("auto")).ok_or("Unknown uncertainty convention")?,ignore_errors:q.no_error.unwrap_or(false)};
         let mut image = fitsviewer_core::load_file_with_options(&path, options)?;
+        remote_data::check_cancelled(&cancelled)?;
         image.info.path = q.path;
         image.to_packet()
     })
@@ -409,16 +432,37 @@ async fn image(
 }
 async fn image_manifest(State(state):State<AppState>,headers:HeaderMap,Query(q):Query<ImageQuery>)->Response{
     if let Err(error)=authorize(&state,&headers,q.token.as_deref()){return error.into_response();}
-    let _permit=match scoped_io(&state,&headers){Ok(permit)=>permit,Err(error)=>return error.into_response()};
-    let path=match resolve_for(&state,&headers,&q.path){Ok(path)=>path,Err(error)=>return error.into_response()};
+    let permit=match scoped_io(&state,&headers){Ok(permit)=>permit,Err(error)=>return error.into_response()};
+    let (path,lease)=match image_source(&state,&headers,&q){Ok(source)=>source,Err(error)=>return error.into_response()};
     if let Err(error)=claim_image(&state,&headers,&q){return error.into_response();}
     let options=match q.options(){Ok(options)=>options,Err(error)=>return (StatusCode::BAD_REQUEST,error).into_response()};
-    let lease=match image_lease(&state,&headers,&q.path){Ok(lease)=>lease,Err(error)=>return error.into_response()};
+    let session=q.session.clone();
+    let generation=q.generation;
+    let work_lease=lease.clone();
     let images=state.images.clone();
-    let result=tokio::task::spawn_blocking(move||{let source=stable_source(&lease)?;let path=source.as_ref().map_or(path.as_path(),|s|s.path());let value=images.manifest(path,&q.path,options)?;if let Some(source)=source{source.verify()?;}Ok::<_,String>(value)}).await;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelImageOnDrop(cancelled.clone());
+    let result=tokio::task::spawn_blocking(move||{
+        let _permit = permit;
+        remote_data::check_cancelled(&cancelled)?;
+        let source=stable_source(&work_lease)?;
+        let path=source.as_ref().map_or(path.as_path(),|s|s.path());
+        let value=images.manifest_cancellable(path,&q.path,options,&cancelled)?;
+        if let Some(source)=source{source.verify()?;}
+        Ok::<_,String>(value)
+    }).await;
     if state.runtime.fver{if let Err(error)=authorize(&state,&headers,None){return error.into_response();}}
     match result{
-        Ok(Ok(value))=>Json(value).into_response(),Ok(Err(error))=>(if error.contains("source_changed"){StatusCode::CONFLICT}else{StatusCode::UNPROCESSABLE_ENTITY},error).into_response(),Err(_)=>(StatusCode::INTERNAL_SERVER_ERROR,"Image metadata task failed").into_response(),
+        Ok(Ok(value))=>{
+            if let (Some(token),Some(lease))=(scoped(&state,&headers),lease.as_ref()){
+                if let Err(error)=state.broker.lock().unwrap().confirm_image(token,lease,session.as_deref(),generation){
+                    return error.into_response();
+                }
+            }
+            Json(value).into_response()
+        },
+        Ok(Err(error))=>(if error.contains("source_changed"){StatusCode::CONFLICT}else{StatusCode::UNPROCESSABLE_ENTITY},error).into_response(),
+        Err(_)=>(StatusCode::INTERNAL_SERVER_ERROR,"Image metadata task failed").into_response(),
     }
 }
 async fn image_full(State(state):State<AppState>,headers:HeaderMap,Query(image):Query<ImageQuery>,Query(q):Query<TileQuery>)->Response{
@@ -433,17 +477,20 @@ async fn image_pixel(State(state):State<AppState>,headers:HeaderMap,Query(image)
 async fn image_piece(state:AppState,headers:HeaderMap,image:ImageQuery,q:TileQuery,kind:&'static str)->Response{
     if let Err(error)=authorize(&state,&headers,image.token.as_deref()){return error.into_response();}
     if ![0,16].contains(&q.display_bits){return (StatusCode::BAD_REQUEST,"Display tiles support original or 16-bit samples").into_response();}
-    let _permit=match scoped_io(&state,&headers){Ok(permit)=>permit,Err(error)=>return error.into_response()};
-    let path=match resolve_for(&state,&headers,&image.path){Ok(path)=>path,Err(error)=>return error.into_response()};
+    let permit=match scoped_io(&state,&headers){Ok(permit)=>permit,Err(error)=>return error.into_response()};
+    let (path,lease)=match image_source(&state,&headers,&image){Ok(source)=>source,Err(error)=>return error.into_response()};
     if let Err(error)=claim_image(&state,&headers,&image){return error.into_response();}
     let options=match image.options(){Ok(options)=>options,Err(error)=>return (StatusCode::BAD_REQUEST,error).into_response()};
-    let lease=match image_lease(&state,&headers,&image.path){Ok(lease)=>lease,Err(error)=>return error.into_response()};
     let images=state.images.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelImageOnDrop(cancelled.clone());
     let result=tokio::task::spawn_blocking(move||{
+        let _permit = permit;
+        remote_data::check_cancelled(&cancelled)?;
         let source=stable_source(&lease)?;let path=source.as_ref().map_or(path.as_path(),|s|s.path());
-        let value=if kind=="pixel"{images.pixel(path,&image.path,options,&q.version,q.x,q.y).and_then(|v|serde_json::to_vec(&v).map_err(|e|e.to_string()))}
-        else if kind=="full"{images.full(path,&image.path,options,&q.version)}
-        else{images.display_tile(path,&image.path,options,&q.version,q.level,q.x,q.y,q.display_bits==16)}?;if let Some(source)=source{source.verify()?;}Ok::<_,String>(value)
+        let value=if kind=="pixel"{images.pixel(path,&image.path,options,&q.version,q.x,q.y,&cancelled).and_then(|v|serde_json::to_vec(&v).map_err(|e|e.to_string()))}
+        else if kind=="full"{images.full(path,&image.path,options,&q.version,&cancelled)}
+        else{images.display_tile(path,&image.path,options,&q.version,q.level,q.x,q.y,q.display_bits==16,&cancelled)}?;if let Some(source)=source{source.verify()?;}Ok::<_,String>(value)
     }).await;
     if state.runtime.fver{if let Err(error)=authorize(&state,&headers,None){return error.into_response();}}
     match result{
@@ -454,7 +501,7 @@ async fn image_piece(state:AppState,headers:HeaderMap,image:ImageQuery,q:TileQue
 }
 async fn scientific(State(state):State<AppState>,headers:HeaderMap,Json(mut input):Json<ScienceInput>)->Response{
     if let Err(error)=authorize(&state,&headers,None){return error.into_response();}
-    fn validate(state:&AppState,headers:&HeaderMap,value:&mut serde_json::Value)->Result<(),(StatusCode,String)>{
+    fn validate(state:&AppState,headers:&HeaderMap,value:&mut serde_json::Value,scoped_request:bool)->Result<(),(StatusCode,String)>{
         match value {
             serde_json::Value::Object(object)=>{
                 for (key,value) in object {
@@ -463,27 +510,59 @@ async fn scientific(State(state):State<AppState>,headers:HeaderMap,Json(mut inpu
                         let uploads=value.as_object_mut().ok_or((StatusCode::BAD_REQUEST,"TAP uploads must be a name-to-path object".into()))?;
                         for path in uploads.values_mut(){let input=path.as_str().ok_or((StatusCode::BAD_REQUEST,"TAP upload paths must be strings".into()))?;*path=serde_json::Value::String(resolve_for(state,headers,input)?.to_string_lossy().into_owned());}
                     }else if key.ends_with("path") || key=="catalogue" {
-                        if let Some(path)=value.as_str(){if key=="mask_path" && path.trim().is_empty(){continue;}*value=serde_json::Value::String(resolve_for(state,headers,path)?.to_string_lossy().into_owned());}else{validate(state,headers,value)?;}
-                    }else{validate(state,headers,value)?;}
+                        if let Some(path)=value.as_str(){
+                            if key=="mask_path" && path.trim().is_empty(){continue;}
+                            if !scoped_request || path.starts_with("artifact:"){
+                                *value=serde_json::Value::String(resolve_for(state,headers,path)?.to_string_lossy().into_owned());
+                            }
+                        }else{validate(state,headers,value,scoped_request)?;}
+                    }else{validate(state,headers,value,scoped_request)?;}
                 }
             },
-            serde_json::Value::Array(array)=>for value in array {validate(state,headers,value)?;},
+            serde_json::Value::Array(array)=>for value in array {validate(state,headers,value,scoped_request)?;},
             _=>{},
         }Ok(())
     }
     #[cfg(not(feature="pro"))] if let Err(error)=mini_science(&input.operation,&input.params){return (StatusCode::FORBIDDEN,error).into_response();}
     let capability=scoped(&state,&headers).map(str::to_owned);
-    if let Some(token)=&capability{let mut broker=state.broker.lock().unwrap();broker.refresh(token,&state.science);if let Err(error)=broker.science(token,&input.operation,&mut input.params){return error.into_response();}}
     let lifecycle_only=remote_broker::lifecycle_only(&input.operation);
-    let _permit=if lifecycle_only{None}else{match scoped_io(&state,&headers){Ok(permit)=>permit,Err(error)=>return error.into_response()}};
-    if !(capability.is_some() && lifecycle_only){if let Err(error)=validate(&state,&headers,&mut input.params){return error.into_response();}}
-    let leases=if lifecycle_only{Vec::new()}else{capability.as_ref().map(|token|state.broker.lock().unwrap().leases(token,&input.params)).unwrap_or_default()};
-    let work_leases=leases.clone();let starting=input.operation=="job_start";let lifecycle=capability.as_ref().map(|token|state.broker.lock().unwrap().lifecycle(token,&input.params)).unwrap_or_else(||input.params.clone());
+    let (leases,lifecycle)=if let Some(token)=&capability{
+        let mut broker=state.broker.lock().unwrap();
+        broker.refresh(token,&state.science);
+        if let Err(error)=broker.science(token,&input.operation,&mut input.params){return error.into_response();}
+        let leases=if lifecycle_only{Vec::new()}else{broker.leases(token,&input.operation,&input.params)};
+        (leases,broker.lifecycle(token,&input.params))
+    }else{(Vec::new(),input.params.clone())};
+    let permit=if lifecycle_only{None}else{match scoped_io(&state,&headers){Ok(permit)=>permit,Err(error)=>return error.into_response()}};
+    if !(capability.is_some() && lifecycle_only){if let Err(error)=validate(&state,&headers,&mut input.params,capability.is_some()){return error.into_response();}}
+    let work_leases=leases.clone();
+    let operation=input.operation.clone();
+    let starting=operation=="job_start";
+    let polling=operation=="job_status";
     let may_artifact=starting || ["job_status","export","rgb","math_preview","reproject","gaia_solve"].contains(&input.operation.as_str());
     let bridge=state.science.clone();
-    let result=tokio::task::spawn_blocking(move||{let sources=work_leases.iter().map(remote_broker::ReadLease::prepare).collect::<Result<Vec<_>,_>>().map_err(|e|(e,false))?;let names=sources.iter().map(|s|(s.logical().to_string_lossy().into_owned(),s.path().to_string_lossy().into_owned())).collect::<Vec<_>>();replace_names(&mut input.params,&names);let mut value=match input.operation.as_str(){"measure"=>measure_json(&input.params),"header"=>header_json(&input.params),_=>bridge.call(&input.operation,input.params)}.map_err(|e|(e,true))?;replace_names(&mut value,&names.into_iter().map(|(from,to)|(to,from)).collect::<Vec<_>>());let verification=sources.iter().try_for_each(|source|source.verify());Ok::<_,(String,bool)>((value,verification))}).await;
+    let result=tokio::task::spawn_blocking(move||{
+        let _permit=permit;
+        let sources=if polling{Vec::new()}else{
+            work_leases.iter().map(remote_broker::ReadLease::prepare).collect::<Result<Vec<_>,_>>().map_err(|e|(e,false))?
+        };
+        let names=sources.iter().map(|s|(s.logical().to_string_lossy().into_owned(),s.path().to_string_lossy().into_owned())).collect::<Vec<_>>();
+        replace_names(&mut input.params,&names);
+        let mut value=match input.operation.as_str(){"measure"=>measure_json(&input.params),"header"=>header_json(&input.params),_=>bridge.call(&input.operation,input.params)}.map_err(|e|(e,true))?;
+        let sources=if polling && value["state"]=="completed"{
+            work_leases.iter().map(remote_broker::ReadLease::prepared).collect::<Result<Vec<_>,_>>()
+        }else{Ok(sources)};
+        let verification=sources.and_then(|sources|{
+            let names=sources.iter().map(|s|(s.path().to_string_lossy().into_owned(),s.logical().to_string_lossy().into_owned())).collect::<Vec<_>>();
+            replace_names(&mut value,&names);
+            sources.iter().try_for_each(|source|source.verify())
+        });
+        Ok::<_,(String,bool)>((value,verification))
+    }).await;
     match result {
-        Ok(Ok((mut value,verification)))=>{if let Err(error)=authorize(&state,&headers,None){if capability.is_some() && (may_artifact || artifact_result(&value)){compensate_scoped(&state,&lifecycle,starting,Some(&value)).await;}return error.into_response();}
+        Ok(Ok((mut value,verification)))=>{
+          if let Some(token)=&capability{state.broker.lock().unwrap().finish_job(token,&operation,&value,&lifecycle);}
+          if let Err(error)=authorize(&state,&headers,None){if capability.is_some() && (may_artifact || artifact_result(&value)){compensate_scoped(&state,&lifecycle,starting,Some(&value)).await;}return error.into_response();}
           if let Err(error)=verification{if capability.is_some() && (may_artifact || artifact_result(&value)){compensate_scoped(&state,&lifecycle,starting,Some(&value)).await;}return (StatusCode::CONFLICT,error).into_response();}
           if let Some(token)=&capability{
             let result=state.broker.lock().unwrap().record(token,&value,&state.science,starting,&leases,&lifecycle);

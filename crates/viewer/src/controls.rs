@@ -160,6 +160,7 @@ mod tests{
         let mut prefs=old;prefs.language="zh-CN".into();prefs.render.palette.name="Open".into();
         let restored=Preferences::parse(&serde_json::to_string(&prefs).unwrap()).unwrap();assert_eq!(restored.render.palette.name,"Open");
         prefs.shortcuts=vec![("Ctrl+F".into(),"Fit".into()),("Ctrl+F".into(),"Header".into())];assert!(prefs.validate().is_err());
+        prefs.shortcuts=vec![("Ctrl+O".into(),"Fit".into())];assert!(prefs.validate().is_err());
         assert!(Preferences::parse("{\"language\":\"invalid\"}").is_err());
     }
     #[test]fn preferences_round_trip_every_language_without_translating_identifiers(){
@@ -199,7 +200,7 @@ mod tests{
         prefs.image_pro_width=f32::NAN;assert!(prefs.validate().is_err());
     }
 }
-fn valid_shortcut(key:&str)->bool {key.len()==6 && key.starts_with("Ctrl+") && key.as_bytes()[5].is_ascii_uppercase()}
+fn valid_shortcut(key:&str)->bool {key.len()==6 && key.starts_with("Ctrl+") && key.as_bytes()[5].is_ascii_uppercase() && key!="Ctrl+O"}
 
 #[cfg(not(target_arch="wasm32"))]
 pub(crate) fn settings_path()->std::path::PathBuf{
@@ -246,9 +247,10 @@ pub struct Tools {
     shortcut_key:String,
     shortcut_action:String,
     io_path:String,
+    confirm_restore:bool,
 }
 impl Default for Tools {
-    fn default()->Self{Self{prefs:load().for_startup(),settings_open:false,histogram_open:false,histogram:None,histogram_builds:0,histogram_limits:None,histogram_controls:serde_json::Value::Null,histogram_drag_low:true,json:String::new(),message:String::new(),applied_theme:String::new(),shortcut_key:"Ctrl+F".into(),shortcut_action:"Fit".into(),io_path:"fitsviewer-ui.json".into()}}
+    fn default()->Self{Self{prefs:load().for_startup(),settings_open:false,histogram_open:false,histogram:None,histogram_builds:0,histogram_limits:None,histogram_controls:serde_json::Value::Null,histogram_drag_low:true,json:String::new(),message:String::new(),applied_theme:String::new(),shortcut_key:"Ctrl+F".into(),shortcut_action:"Fit".into(),io_path:"fitsviewer-ui.json".into(),confirm_restore:false}}
 }
 impl Tools {
     pub fn apply_theme(&mut self,ctx:&egui::Context){
@@ -257,68 +259,146 @@ impl Tools {
     }
     pub fn toolbar(&mut self,ui:&mut egui::Ui,allow_pro:bool){
         ui.horizontal(|ui|{
-            if ui.selectable_label(self.prefs.mode=="Minimal",crate::i18n::t("Minimal")).clicked(){self.prefs.mode="Minimal".into();}
+            if crate::ui_style::ghost_toggle(ui,self.prefs.mode=="Minimal",crate::i18n::t("Minimal")).clicked(){self.prefs.mode="Minimal".into();}
             #[cfg(feature="pro")]
-            if ui.add_enabled(allow_pro,egui::Button::selectable(self.prefs.mode=="PRO","PRO")).on_disabled_hover_text(crate::i18n::t("Scientific PRO tools require a selected Python environment and service")).clicked(){self.prefs.mode="PRO".into();}
+            if ui.add_enabled_ui(allow_pro,|ui|crate::ui_style::ghost_toggle(ui,self.prefs.mode=="PRO","PRO")).inner.on_disabled_hover_text(crate::i18n::t("Scientific PRO tools require a selected Python environment and service")).clicked(){self.prefs.mode="PRO".into();}
         });
     }
     pub fn shortcut(&self,ctx:&egui::Context)->Option<String>{
         if ctx.wants_keyboard_input(){return None;}
-        ctx.input(|i|self.prefs.shortcuts.iter().find(|(key,_)|i.modifiers.ctrl && egui::Key::from_name(&key[5..]).is_some_and(|k|i.key_pressed(k))).map(|(_,a)|a.clone()))
-    }
-    pub fn settings(&mut self,ctx:&egui::Context,maximum:f64,windows:&mut crate::window_layout::Runtime){
-        let mut open=self.settings_open;
-        windows.show(ctx,crate::window_layout::Key::Settings,crate::i18n::t("Viewer tools"),&mut open,egui::vec2(430.,480.),|ui|self.settings_ui(ui,ctx,maximum));self.settings_open=open;
+        ctx.input_mut(|i|{
+            let found=self.prefs.shortcuts.iter().find_map(|(key,action)|{
+                let k=egui::Key::from_name(&key[5..])?;
+                (i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(k)).then(||(k,action.clone()))
+            });
+            if let Some((k,action))=found{i.consume_key(egui::Modifiers::CTRL,k);Some(action)}else{None}
+        })
     }
     pub fn settings_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,maximum:f64){
+        use crate::i18n::t;
         crate::ribbon::align_controls(ui);
-        ui.checkbox(&mut self.prefs.compass,crate::i18n::t("N / E"));
-        information(ui,"settings-help",|ui|{ui.label(crate::i18n::t("Applies to new windows only; does not switch the current mode."));ui.label(crate::i18n::t("Manual threshold, in scaled physical units; no detector saturation is inferred."));});
+        let grid=|id:&str|egui::Grid::new(id).num_columns(2).spacing([12.,6.]).min_col_width(120.);
+        crate::ui_style::section_header(ui,t("Appearance"));
+        grid("settings-appearance").show(ui,|ui|{
+            ui.label(t("Language"));
             egui::ComboBox::from_id_salt("interface-language").selected_text(crate::i18n::language_label(&self.prefs.language)).show_ui(ui,|ui|{for (code,name) in crate::i18n::LANGUAGES{ui.selectable_value(&mut self.prefs.language,code.into(),name);}});
-            egui::ComboBox::new("Interface theme",crate::i18n::t("Interface theme")).selected_text(crate::i18n::t(&self.prefs.theme)).show_ui(ui,|ui|{for name in ["Dark","Light","Night"]{ui.selectable_value(&mut self.prefs.theme,name.into(),crate::i18n::t(name));}});
-            egui::ComboBox::new("default-startup-mode",crate::i18n::t("Default startup mode")).selected_text(crate::i18n::t(&self.prefs.default_mode)).show_ui(ui,|ui|{for &mode in if cfg!(feature="pro"){&["Minimal","PRO"][..]}else{&["Minimal"][..]}{ui.selectable_value(&mut self.prefs.default_mode,mode.into(),crate::i18n::t(mode));}});
-            ui.checkbox(&mut self.prefs.open_in_same_window,crate::i18n::t("Open new images in the same window"));
-            ui.checkbox(&mut self.prefs.compact_large_images,crate::i18n::t("Use 16-bit display tiles for large images in Minimal mode"));
+            ui.end_row();
+            ui.label(t("Interface theme"));
+            egui::ComboBox::from_id_salt("Interface theme").selected_text(t(&self.prefs.theme)).show_ui(ui,|ui|{for name in ["Dark","Light","Night"]{ui.selectable_value(&mut self.prefs.theme,name.into(),t(name));}});
+            ui.end_row();
+        });
+        crate::ui_style::section_header(ui,t("Startup"));
+        grid("settings-startup").show(ui,|ui|{
+            ui.label(t("Default startup mode"));
+            ui.horizontal(|ui|{
+                egui::ComboBox::from_id_salt("default-startup-mode").selected_text(t(&self.prefs.default_mode)).show_ui(ui,|ui|{for &mode in if cfg!(feature="pro"){&["Minimal","PRO"][..]}else{&["Minimal"][..]}{ui.selectable_value(&mut self.prefs.default_mode,mode.into(),t(mode));}});
+                information(ui,"settings-startup-help",|ui|{ui.label(t("Applies to new windows only; does not switch the current mode."));});
+            });
+            ui.end_row();
+            ui.label("");ui.checkbox(&mut self.prefs.open_in_same_window,t("Open new images in the same window"));ui.end_row();
+        });
+        crate::ui_style::section_header(ui,t("Display"));
+        grid("settings-display").show(ui,|ui|{
             let mut palette=self.prefs.render.palette.name.clone();
-            egui::ComboBox::new("Palette",crate::i18n::t("Palette")).selected_text(if Palette::NAMES.contains(&palette.as_str()){crate::i18n::t(&palette)}else{&palette}).show_ui(ui,|ui|{for name in Palette::NAMES{ui.selectable_value(&mut palette,name.into(),crate::i18n::t(name));}});
+            ui.label(t("Palette"));
+            egui::ComboBox::from_id_salt("Palette").selected_text(if Palette::NAMES.contains(&palette.as_str()){t(&palette)}else{&palette}).show_ui(ui,|ui|{for name in Palette::NAMES{ui.selectable_value(&mut palette,name.into(),t(name));}});
+            ui.end_row();
             if palette!=self.prefs.render.palette.name{self.prefs.render.palette=Palette::builtin(&palette);}
-            ui.checkbox(&mut self.prefs.colorbar,crate::i18n::t("Colorbar"));
-            egui::ComboBox::new("Colorbar position",crate::i18n::t("Colorbar position")).selected_text(crate::i18n::t(&self.prefs.colorbar_position)).show_ui(ui,|ui|{for name in ["Left","Right","Top","Bottom"]{ui.selectable_value(&mut self.prefs.colorbar_position,name.into(),crate::i18n::t(name));}});
+            ui.label("");ui.checkbox(&mut self.prefs.colorbar,t("Colorbar"));ui.end_row();
+            ui.label(t("Colorbar position"));
+            egui::ComboBox::from_id_salt("Colorbar position").selected_text(t(&self.prefs.colorbar_position)).show_ui(ui,|ui|{for name in ["Left","Right","Top","Bottom"]{ui.selectable_value(&mut self.prefs.colorbar_position,name.into(),t(name));}});
+            ui.end_row();
+            ui.label("");ui.checkbox(&mut self.prefs.compass,t("N / E"));ui.end_row();
             let mut masked=self.prefs.render.mask.is_some();
-            if ui.checkbox(&mut masked,crate::i18n::t("Physical-value threshold overlay")).changed(){self.prefs.render.mask=masked.then_some(ThresholdMask{threshold:maximum,opacity:0.55,color:[255,70,30],style:MaskStyle::Fill});}
+            ui.label("");
+            if ui.checkbox(&mut masked,t("Physical-value threshold overlay")).changed(){self.prefs.render.mask=masked.then_some(ThresholdMask{threshold:maximum,opacity:0.55,color:[255,70,30],style:MaskStyle::Fill});}
+            ui.end_row();
             if let Some(mask)=&mut self.prefs.render.mask {
-                ui.horizontal(|ui|{ui.label(crate::i18n::t("Threshold"));ui.add(egui::DragValue::new(&mut mask.threshold).speed(maximum.abs().max(1.)*0.001));});
-                ui.add(egui::Slider::new(&mut mask.opacity,0.0..=1.0).text(crate::i18n::t("Opacity")));
-                ui.color_edit_button_srgb(&mut mask.color);
-                egui::ComboBox::new("Mask style",crate::i18n::t("Mask style")).selected_text(crate::i18n::t(if mask.style==MaskStyle::Fill{"Fill"}else{"Outline"})).show_ui(ui,|ui|{ui.selectable_value(&mut mask.style,MaskStyle::Fill,crate::i18n::t("Fill"));ui.selectable_value(&mut mask.style,MaskStyle::Outline,crate::i18n::t("Outline"));});
-                ui.weak(crate::i18n::t("Manual threshold, in scaled physical units; no detector saturation is inferred."));
+                ui.label(t("Threshold"));
+                ui.horizontal(|ui|{
+                    ui.add(egui::DragValue::new(&mut mask.threshold).speed(maximum.abs().max(1.)*0.001));
+                    information(ui,"settings-threshold-help",|ui|{ui.label(t("Manual threshold, in scaled physical units; no detector saturation is inferred."));});
+                });
+                ui.end_row();
+                ui.label(t("Opacity"));ui.add(egui::Slider::new(&mut mask.opacity,0.0..=1.0));ui.end_row();
+                ui.label(t("Color"));ui.color_edit_button_srgb(&mut mask.color);ui.end_row();
+                ui.label(t("Mask style"));
+                egui::ComboBox::from_id_salt("Mask style").selected_text(t(if mask.style==MaskStyle::Fill{"Fill"}else{"Outline"})).show_ui(ui,|ui|{ui.selectable_value(&mut mask.style,MaskStyle::Fill,t("Fill"));ui.selectable_value(&mut mask.style,MaskStyle::Outline,t("Outline"));});
+                ui.end_row();
             }
-            egui::CollapsingHeader::new(crate::i18n::t("Quick toolbar")).id_salt("Quick toolbar").show(ui,|ui|{
-                for name in ACTIONS {let mut enabled=self.prefs.toolbar.iter().any(|a|a==name);if ui.checkbox(&mut enabled,crate::i18n::t(name)).changed(){if enabled{self.prefs.toolbar.push(name.into());}else{self.prefs.toolbar.retain(|a|a!=name);}}}
-                for index in 0..self.prefs.toolbar.len(){ui.horizontal(|ui|{ui.label(crate::i18n::t(&self.prefs.toolbar[index]));if index>0 && ui.small_button(crate::i18n::t("Up")).clicked(){self.prefs.toolbar.swap(index,index-1);}if index+1<self.prefs.toolbar.len() && ui.small_button(crate::i18n::t("Down")).clicked(){self.prefs.toolbar.swap(index,index+1);}});}
+        });
+        crate::ui_style::section_header(ui,t("Performance"));
+        ui.checkbox(&mut self.prefs.compact_large_images,t("Use 16-bit display tiles for large images in Minimal mode"));
+        crate::ui_style::section_header(ui,t("Toolbar and shortcuts"));
+        egui::CollapsingHeader::new(t("Quick toolbar")).id_salt("Quick toolbar").show(ui,|ui|{
+            for name in ACTIONS {let mut enabled=self.prefs.toolbar.iter().any(|a|a==name);if ui.checkbox(&mut enabled,t(name)).changed(){if enabled{self.prefs.toolbar.push(name.into());}else{self.prefs.toolbar.retain(|a|a!=name);}}}
+            ui.separator();
+            let mut swap=None;
+            for index in 0..self.prefs.toolbar.len(){ui.horizontal(|ui|{
+                ui.label(t(&self.prefs.toolbar[index]));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if index+1<self.prefs.toolbar.len() && crate::icons::icon_button_sized(ui,crate::icons::Icon::Down,t("Down"),20.).clicked(){swap=Some((index,index+1));}
+                    if index>0 && crate::icons::icon_button_sized(ui,crate::icons::Icon::Up,t("Up"),20.).clicked(){swap=Some((index,index-1));}
+                });
+            });}
+            if let Some((a,b))=swap{self.prefs.toolbar.swap(a,b);}
+        });
+        egui::CollapsingHeader::new(t("Additional shortcuts")).id_salt("Additional shortcuts").show(ui,|ui|{
+            grid("settings-shortcut-assign").show(ui,|ui|{
+                ui.label(t("Shortcut"));
+                ui.add(egui::TextEdit::singleline(&mut self.shortcut_key).hint_text("Ctrl+F").desired_width(120.));
+                ui.end_row();
+                ui.label(t("Action"));
+                egui::ComboBox::from_id_salt("shortcut-action").selected_text(t(&self.shortcut_action)).show_ui(ui,|ui|{for name in ACTIONS{ui.selectable_value(&mut self.shortcut_action,name.into(),t(name));}});
+                ui.end_row();
             });
-            egui::CollapsingHeader::new(crate::i18n::t("Additional shortcuts")).id_salt("Additional shortcuts").show(ui,|ui|{
-                ui.text_edit_singleline(&mut self.shortcut_key);
-                egui::ComboBox::from_id_salt("shortcut-action").selected_text(crate::i18n::t(&self.shortcut_action)).show_ui(ui,|ui|{for name in ACTIONS{ui.selectable_value(&mut self.shortcut_action,name.into(),crate::i18n::t(name));}});
-                if ui.button(crate::i18n::t("Assign Ctrl+letter")).clicked(){if valid_shortcut(&self.shortcut_key){self.prefs.shortcuts.retain(|(k,_)|k!=&self.shortcut_key);self.prefs.shortcuts.push((self.shortcut_key.clone(),self.shortcut_action.clone()));}else{self.message="Use Ctrl+ followed by one uppercase letter".into();}}
-                for (key,action) in &self.prefs.shortcuts{ui.label(format!("{key}: {}",crate::i18n::t(action)));}
-            });
-            egui::CollapsingHeader::new(crate::i18n::t("Preferences and custom palette")).id_salt("Preferences and custom palette").show(ui,|ui|{
+            if ui.button(t("Assign Ctrl+letter")).clicked(){
+                let key=self.shortcut_key.trim().to_owned();
+                if key.eq_ignore_ascii_case("Ctrl+O"){self.message="Ctrl+O is reserved for Open file; choose another letter".into();}
+                else if valid_shortcut(&key){self.prefs.shortcuts.retain(|(k,_)|k!=&key);self.prefs.shortcuts.push((key,self.shortcut_action.clone()));self.message.clear();}
+                else{self.message="Use Ctrl+ followed by one uppercase letter".into();}
+            }
+            if self.prefs.shortcuts.is_empty(){ui.weak(t("No additional shortcuts"));}
+            let mut remove=None;
+            for (index,(key,action)) in self.prefs.shortcuts.iter().enumerate(){ui.horizontal(|ui|{
+                ui.monospace(key.as_str());ui.label(t(action));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if crate::icons::ghost_icon_button(ui,crate::icons::Icon::Close,t("Remove shortcut"),20.,None).clicked(){remove=Some(index);}
+                });
+            });}
+            if let Some(index)=remove{self.prefs.shortcuts.remove(index);}
+        });
+        crate::ui_style::section_header(ui,t("Preferences backup and import"));
+        egui::CollapsingHeader::new(crate::i18n::t("Preferences and custom palette")).id_salt("Preferences and custom palette").show(ui,|ui|{
                 ui.text_edit_singleline(&mut self.io_path);
                 ui.horizontal(|ui|{
                     if ui.button(crate::i18n::t("Save JSON file")).clicked(){let text=serde_json::to_string_pretty(&self.prefs).unwrap_or_default();self.message=match crate::text_io::save(&self.io_path,&text){Ok(())=>"Preferences exported".into(),Err(error)=>error};}
                     if ui.button(crate::i18n::t("Load JSON file")).clicked(){
                         #[cfg(not(target_arch="wasm32"))]
-                        {match crate::text_io::read(&self.io_path).and_then(|text|Preferences::parse(&text)){Ok(prefs)=>{self.prefs=prefs;self.message="Preferences imported".into();},Err(error)=>self.message=error,}}
+                        {let current_mode=self.prefs.mode.clone();match crate::text_io::read(&self.io_path).and_then(|text|Preferences::parse(&text)){Ok(mut prefs)=>{prefs.mode=current_mode;self.prefs=prefs;self.message="Preferences imported".into();},Err(error)=>self.message=error,}}
                         #[cfg(target_arch="wasm32")]
                         {if let Err(error)=crate::text_io::browser("importPreferences",&[]){self.message=error;}}
                     }
                 });
                 ui.horizontal(|ui|{
                     if ui.button(crate::i18n::t("Export JSON / Copy")).clicked(){self.json=serde_json::to_string_pretty(&self.prefs).unwrap_or_default();ctx.copy_text(self.json.clone());self.message="Preferences copied. Save this JSON for backup; it contains no session tokens.".into();}
-                    if ui.button(crate::i18n::t("Import JSON")).clicked(){match Preferences::parse(&self.json){Ok(p)=>{self.prefs=p;self.message="Validated preferences imported".into();},Err(e)=>self.message=e}}
-                    if ui.button(crate::i18n::t("Restore defaults")).clicked(){self.prefs=Preferences::default();self.message="Defaults restored".into();}
+                    if ui.button(crate::i18n::t("Import JSON")).clicked(){let current_mode=self.prefs.mode.clone();match Preferences::parse(&self.json){Ok(mut p)=>{p.mode=current_mode;self.prefs=p;self.message="Validated preferences imported".into();},Err(e)=>self.message=e}}
+                    if !self.confirm_restore {
+                        if crate::ui_style::danger_button(ui,true,crate::i18n::t("Restore defaults")).clicked(){self.confirm_restore=true;}
+                    }
                 });
+                if self.confirm_restore {
+                    ui.horizontal_wrapped(|ui|{
+                        ui.colored_label(ui.visuals().warn_fg_color,crate::i18n::t("Restore all preferences to defaults?"));
+                        if crate::ui_style::danger_button(ui,true,crate::i18n::t("Confirm")).clicked(){
+                            let current_mode=self.prefs.mode.clone();
+                            let mut next=Preferences::default();
+                            next.mode=current_mode;
+                            self.prefs=next;self.confirm_restore=false;self.message="Defaults restored".into();
+                        }
+                        if ui.button(crate::i18n::t("Cancel")).clicked(){self.confirm_restore=false;}
+                    });
+                }
                 ui.add(egui::TextEdit::multiline(&mut self.json).desired_rows(7).desired_width(f32::INFINITY));
                 ui.weak(crate::i18n::t("Custom palette: set render.palette.name and 2–256 RGBA control points in JSON. Unknown fields are ignored; invalid data does not replace current preferences."));
             });
@@ -373,9 +453,10 @@ impl Tools {
                     }
                 }
                 response.on_hover_text(crate::i18n::t("Drag Low / High markers; right-click to set High"));
+                let colors=crate::ui_style::colors(ui.ctx());
                 let height=|n:u64|if self.prefs.histogram_log_counts{(n as f64).ln_1p()}else{n as f64};let maximum=height(*hist.counts.iter().max().unwrap_or(&1)).max(1.);
-                for (i,&n) in hist.counts.iter().enumerate(){let x0=rect.left()+rect.width()*i as f32/hist.counts.len() as f32;let x1=rect.left()+rect.width()*(i+1) as f32/hist.counts.len() as f32;painter.rect_filled(Rect::from_min_max(Pos2::new(x0,rect.bottom()-(height(n)/maximum) as f32*rect.height()),Pos2::new(x1,rect.bottom())),0.,Color32::from_rgb(75,155,185));}
-                for (bound,label) in [(edited.0,"L"),(edited.1,"H")]{let x=to_x(bound);if x>=rect.left() && x<=rect.right(){painter.line_segment([Pos2::new(x,rect.top()),Pos2::new(x,rect.bottom())],Stroke::new(1.5_f32,Color32::YELLOW));painter.circle_filled(Pos2::new(x,rect.top()+5.),4.,Color32::YELLOW);painter.text(Pos2::new(x,rect.top()+12.),egui::Align2::CENTER_TOP,label,egui::FontId::proportional(10.),Color32::YELLOW);}}
+                for (i,&n) in hist.counts.iter().enumerate(){let x0=rect.left()+rect.width()*i as f32/hist.counts.len() as f32;let x1=rect.left()+rect.width()*(i+1) as f32/hist.counts.len() as f32;painter.rect_filled(Rect::from_min_max(Pos2::new(x0,rect.bottom()-(height(n)/maximum) as f32*rect.height()),Pos2::new(x1,rect.bottom())),0.,colors.histogram_bar);}
+                for (bound,label) in [(edited.0,"L"),(edited.1,"H")]{let x=to_x(bound);if x>=rect.left() && x<=rect.right(){painter.line_segment([Pos2::new(x,rect.top()),Pos2::new(x,rect.bottom())],Stroke::new(1.5_f32,colors.histogram_marker));painter.circle_filled(Pos2::new(x,rect.top()+5.),4.,colors.histogram_marker);painter.text(Pos2::new(x,rect.top()+12.),egui::Align2::CENTER_TOP,label,egui::FontId::proportional(10.),colors.histogram_marker);}}
             }else{ui.label(crate::i18n::t("Open an image to compute its histogram."));}
     }
     pub fn image_area(&self,painter:&egui::Painter,mut area:Rect,low:f64,high:f64,stretch:Stretch,invert:bool,tone:DisplayTone,unit:&str,mapping:Option<&ScaleMapping>)->Rect{
@@ -392,8 +473,9 @@ impl Tools {
             let segment=if horizontal{Rect::from_min_max(Pos2::new(bar.left()+bar.width()*i as f32/256.,bar.top()),Pos2::new(bar.left()+bar.width()*(i+1) as f32/256.,bar.bottom()))}else{Rect::from_min_max(Pos2::new(bar.left(),bar.bottom()-bar.height()*(i+1) as f32/256.),Pos2::new(bar.right(),bar.bottom()-bar.height()*i as f32/256.))};
             painter.rect_filled(segment,0.,Color32::from_rgba_unmultiplied(c[0],c[1],c[2],c[3]));
         }
-        for t in [0.,0.5,1.] {let value=low+(high-low)*t;let (point,align)=if horizontal{(Pos2::new(bar.left()+bar.width()*t as f32,bar.bottom()+3.),egui::Align2::CENTER_TOP)}else{(Pos2::new(bar.right()+4.,bar.bottom()-bar.height()*t as f32),egui::Align2::LEFT_CENTER)};painter.text(point,align,format!("{value:.2e}"),egui::FontId::proportional(10.),Color32::LIGHT_GRAY);}
-        if !unit.is_empty(){painter.text(Pos2::new(bar.center().x,bar.top()-3.),egui::Align2::CENTER_BOTTOM,unit,egui::FontId::proportional(10.),Color32::LIGHT_GRAY);}
+        let label_color=painter.ctx().style().visuals.text_color();
+        for t in [0.,0.5,1.] {let value=low+(high-low)*t;let (point,align)=if horizontal{(Pos2::new(bar.left()+bar.width()*t as f32,bar.bottom()+3.),egui::Align2::CENTER_TOP)}else{(Pos2::new(bar.right()+4.,bar.bottom()-bar.height()*t as f32),egui::Align2::LEFT_CENTER)};painter.text(point,align,format!("{value:.2e}"),egui::FontId::proportional(10.),label_color);}
+        if !unit.is_empty(){painter.text(Pos2::new(bar.center().x,bar.top()-3.),egui::Align2::CENTER_BOTTOM,unit,egui::FontId::proportional(10.),label_color);}
         area
     }
 }
@@ -425,7 +507,7 @@ mod auto_display_tests{
     }
     fn image(spectrum:bool)->FitsImage{
         let values=(0..100).map(|index|if index==10{f64::NAN}else{100.+(index%31) as f64*0.1}).collect();
-        let meta=spectrum.then(||fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new()});
+        let meta=spectrum.then(||fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new(),axis_kind:String::new()});
         FitsImage{info:fitsviewer_core::ImageInfo{path:"display-parameters.fits".into(),hdu:0,width:if spectrum{100}else{10},height:if spectrum{1}else{10},bitpix:-64,bscale:2.,bzero:10.,blank:None,hdus:vec![],header:String::new(),spectrum:meta},pixels:fitsviewer_core::RawPixels::F64(values),spectrum:spectrum.then(||fitsviewer_core::SpectrumData{x:(0..100).map(|index|4000.+index as f64).collect(),error:None})}
     }
     #[test]fn automatic_action_preserves_pixels_camera_and_minimal_lifecycle(){
@@ -443,8 +525,7 @@ mod auto_display_tests{
 
 /// Shared help placement also works in a compiled Mini viewer.
 pub(crate) fn information(ui:&mut egui::Ui,id:impl std::hash::Hash,body:impl FnOnce(&mut egui::Ui)){
-    #[cfg(feature="pro")] crate::workspace_ui::information(ui,id,body);
-    #[cfg(not(feature="pro"))] ui.push_id(id,|ui|{ui.menu_button("…",|ui|{crate::ui_style::menu_style(ui.style_mut());ui.set_max_width(360.);body(ui);}).response.on_hover_text(crate::i18n::t("Info"));});
+    crate::icons::information(ui,id,body);
 }
 
 /// Keep a useful failure visible without filling a tool with a transport traceback.

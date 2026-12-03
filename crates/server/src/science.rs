@@ -1,12 +1,33 @@
 //! Per-host scientific worker, document leases and explicitly pinned result files.
 //! 宿主独占科研子进程树和已交付产物；文档引用独立于 PRO 面板生命周期。
 use serde_json::{json,Value};
-use std::{collections::{HashMap,HashSet,VecDeque},io::{BufRead,BufReader,Read,Write},path::{Path,PathBuf},process::{Child,ChildStdin,Command,Stdio},sync::{mpsc,Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
-use crate::{science_process,science_sessions::{Sessions,Role,Release}};
+use std::{collections::{HashMap,HashSet,VecDeque},io::{BufRead,BufReader,Read,Write},path::{Path,PathBuf},process::{Child,Command,Stdio},sync::{mpsc,Arc,Mutex,Weak,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use crate::{science_process,science_sessions::{Sessions,Role,Release,bind_job_params}};
 type OwnedChild=Arc<Mutex<Child>>;
 type OwnedTree=Arc<Mutex<science_process::Tree>>;
-struct Process {child:OwnedChild,tree:OwnedTree,input:ChildStdin,output:mpsc::Receiver<Result<String,String>>,_owner:science_process::SpawnOwner}
-struct Bus {sequence:u64,events:VecDeque<Value>,heartbeat:Option<Instant>}
+type WorkerKey=Weak<Mutex<Child>>;
+type PipeResult<T>=Result<T,String>;
+struct Request {bytes:Vec<u8>,written:mpsc::Sender<PipeResult<()>>}
+struct Process {child:OwnedChild,tree:OwnedTree,input:mpsc::Sender<Request>,output:mpsc::Receiver<PipeResult<String>>,_owner:science_process::SpawnOwner}
+const SCIENCE_DEADLINE:Duration=Duration::from_secs(120);
+const MAX_JOB_TICKETS:usize=256;
+struct JobTicket {id:String,worker:WorkerKey,tags:Value,delivered:bool}
+fn job_tags(params:&Value)->Value {
+    let mut tags=json!({});
+    for key in ["_viewer_session","_document_generation","_science_role","_role_epoch","_gaia_generation"] {
+        if let Some(value)=params.get(key) {tags[key]=value.clone();}
+    }
+    tags
+}
+impl JobTicket {
+    fn matches(&self,params:&Value)->bool {
+        let tags=job_tags(params);
+        tags==self.tags || tags==json!({}) && self.tags.as_object().is_some_and(|tags|
+            tags.len()==1 && tags.contains_key("_science_role"))
+    }
+}
+struct BridgePeer {seen:Instant,online:bool}
+struct Bus {sequence:u64,events:VecDeque<Value>,bridges:HashMap<String,BridgePeer>}
 struct Artifact {path:PathBuf,owner:String,group:String,epoch:u64,document:u64,pins:HashSet<String>,created:Instant}
 #[cfg(feature="pro")]
 struct ActiveSave {owner:String,document:u64,epoch:u64,cancel:Arc<crate::download_save::SaveControl>}
@@ -17,7 +38,7 @@ impl Drop for SaveGuard<'_>{fn drop(&mut self){if let Ok(mut save)=self.0.lock()
 pub struct Bridge {
     python:Mutex<PathBuf>,environment_config:PathBuf,script:PathBuf,cache:PathBuf,instance:String,
     serial:Mutex<()>,process:Mutex<Option<Process>>,child:Mutex<Option<(OwnedChild,OwnedTree)>>,
-    sessions:Mutex<Sessions>,artifacts:Mutex<HashMap<String,Artifact>>,bus:Mutex<Bus>,stopping:AtomicBool,stop_pending:AtomicBool,
+    sessions:Mutex<Sessions>,artifacts:Mutex<HashMap<String,Artifact>>,bus:Mutex<Bus>,jobs:Mutex<VecDeque<JobTicket>>,stopping:AtomicBool,stop_pending:AtomicBool,
     #[cfg(feature="pro")]
     active_save:Mutex<Option<ActiveSave>>,
     #[cfg(all(test,feature="pro"))]
@@ -27,9 +48,15 @@ impl Bridge {
     pub fn new(python:Option<PathBuf>,project:&Path,cache:PathBuf)->Self {
         let linked=if cfg!(windows){std::env::var_os("LOCALAPPDATA").map(PathBuf::from).and_then(|p|std::fs::read(p.join("FitsViewer/environment.json")).ok()).and_then(|b|serde_json::from_slice::<Value>(&b).ok()).and_then(|v|v["python"].as_str().map(PathBuf::from)).filter(|p|p.is_file())}else{None};
         let environment_config=cache.join("environment.json");
-        let python=python.or_else(||std::env::var_os("FITSVIEWER_PYTHON").map(PathBuf::from)).or_else(||crate::environment::selected(&environment_config)).or(linked).unwrap_or_else(||PathBuf::from(if cfg!(windows){"python"}else{"python3"}));
+        let configured_python=|key:&str|std::env::var_os(key).filter(|path|!path.is_empty()).map(PathBuf::from);
+        let python=python
+            .or_else(||configured_python("FITSVIEWER_PYTHON"))
+            .or_else(||crate::environment::selected(&environment_config))
+            .or_else(||configured_python("FITSVIEWER_DEFAULT_PYTHON"))
+            .or(linked)
+            .unwrap_or_else(||PathBuf::from(if cfg!(windows){"python"}else{"python3"}));
         let instance=format!("host-{}-{}",std::process::id(),uuid::Uuid::new_v4().simple());
-        Self{python:Mutex::new(python),environment_config,script:project.join("web/python/fitsviewer_science.py"),cache:cache.join(&instance),instance,serial:Mutex::new(()),process:Mutex::new(None),child:Mutex::new(None),sessions:Mutex::new(Sessions::default()),artifacts:Mutex::new(HashMap::new()),bus:Mutex::new(Bus{sequence:0,events:VecDeque::new(),heartbeat:None}),stopping:AtomicBool::new(false),stop_pending:AtomicBool::new(false),#[cfg(feature="pro")] active_save:Mutex::new(None),#[cfg(all(test,feature="pro"))] save_checkpoint:Mutex::new(None)}
+        Self{python:Mutex::new(python),environment_config,script:project.join("web/python/fitsviewer_science.py"),cache:cache.join(&instance),instance,serial:Mutex::new(()),process:Mutex::new(None),child:Mutex::new(None),sessions:Mutex::new(Sessions::default()),artifacts:Mutex::new(HashMap::new()),bus:Mutex::new(Bus{sequence:0,events:VecDeque::new(),bridges:HashMap::new()}),jobs:Mutex::new(VecDeque::new()),stopping:AtomicBool::new(false),stop_pending:AtomicBool::new(false),#[cfg(feature="pro")] active_save:Mutex::new(None),#[cfg(all(test,feature="pro"))] save_checkpoint:Mutex::new(None)}
     }
     pub fn cache_root(&self)->&Path{&self.cache}
     pub fn ensure_cache(&self)->Result<(),String>{std::fs::create_dir_all(&self.cache).map_err(|e|e.to_string())?;std::fs::write(self.cache.join(".owner"),&self.instance).map_err(|e|e.to_string())}
@@ -50,8 +77,16 @@ impl Bridge {
         command.arg("-u").arg(&self.script).arg("--cache").arg(&self.cache).env("PYTHONIOENCODING","utf-8").env("MPLBACKEND","Agg").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
         if let Ok(binary)=std::env::current_exe(){command.env("FITSVIEWER_CORE_BINARY",binary);}
         let (mut child,mut owned_tree,owner)=science_process::spawn(command).map_err(|e|format!("Cannot start selected Python environment: {e}. Configure --python or FITSVIEWER_PYTHON."))?;
-        let (Some(input),Some(stdout))=(child.stdin.take(),child.stdout.take())else{owned_tree.stop();let _=child.kill();let _=child.wait();return Err("Missing scientific worker pipes".into());};
+        let (Some(mut stdin),Some(stdout))=(child.stdin.take(),child.stdout.take())else{owned_tree.stop();let _=child.kill();let _=child.wait();return Err("Missing scientific worker pipes".into());};
         let tree=Arc::new(Mutex::new(owned_tree));
+        let (input,requests)=mpsc::channel::<Request>();
+        std::thread::spawn(move||{
+            for request in requests {
+                let result=stdin.write_all(&request.bytes).and_then(|_|stdin.flush()).map_err(|error|error.to_string());
+                let failed=result.is_err();
+                if request.written.send(result).is_err() || failed {break;}
+            }
+        });
         let (sender,output)=mpsc::sync_channel(2);
         std::thread::spawn(move||{
             let mut reader=BufReader::new(stdout);
@@ -65,15 +100,34 @@ impl Bridge {
                 }
             }
         });
-        let child=Arc::new(Mutex::new(child));*self.child.lock().unwrap()=Some((child.clone(),tree.clone()));let mut process=Process{child,tree,input,output,_owner:owner};
-        if self.stopping.load(Ordering::Acquire){stop(&mut process);return Err("Scientific host stopped while the worker was starting".into());}Ok(process)
+        let child=Arc::new(Mutex::new(child));*self.child.lock().unwrap()=Some((child.clone(),tree.clone()));let process=Process{child,tree,input,output,_owner:owner};
+        if self.stopping.load(Ordering::Acquire){self.retire(process);return Err("Scientific host stopped while the worker was starting".into());}Ok(process)
     }
-    fn exchange(process:&mut Process,operation:&str,params:Value)->Result<Value,String>{
-        let encoded=serde_json::to_vec(&json!({"id":1,"operation":operation,"params":params})).map_err(|e|e.to_string())?;
+    fn exchange(&self,operation:&str,params:&Value,start:bool)->Result<Option<(Value,WorkerKey)>,String>{
+        let mut encoded=serde_json::to_vec(&json!({"id":1,"operation":operation,"params":params})).map_err(|e|e.to_string())?;
         if encoded.len()>8*1024*1024{return Err("Scientific request exceeds 8 MiB".into());}
-        process.input.write_all(&encoded).and_then(|_|process.input.write_all(b"\n")).and_then(|_|process.input.flush()).map_err(|e|e.to_string())?;
-        let line=process.output.recv_timeout(Duration::from_secs(120)).map_err(|_|"Scientific worker timed out or stopped".to_string())??;
-        serde_json::from_str(&line).map_err(|e|format!("Invalid scientific response: {e}"))
+        encoded.push(b'\n');
+        let mut slot=self.process.lock().map_err(|_|"Scientific worker lock failed")?;
+        if slot.is_none() && start {*slot=Some(self.start()?);}
+        let Some(process)=slot.as_ref() else {return Ok(None);};
+        let result=exchange_pipes(&process.input,&process.output,encoded,SCIENCE_DEADLINE);
+        match result {
+            Ok(response)=>Ok(Some((response,Arc::downgrade(&process.child)))),
+            Err(error)=>{
+                let process=slot.take().unwrap();
+                drop(slot);
+                self.retire(process);
+                Err(error)
+            }
+        }
+    }
+    fn retire(&self,process:Process){
+        let mut child=self.child.lock().unwrap();
+        if child.as_ref().is_some_and(|(active,_)|Arc::ptr_eq(active,&process.child)){child.take();}
+        drop(child);
+        // A blocked pipe can only be released by ending the process tree. Never
+        // write shutdown to that pipe, or wait for the tree under the bridge locks.
+        std::thread::spawn(move||stop(process,false));
     }
     fn result(response:Value)->Result<Value,String>{if response["ok"]==true{Ok(response["result"].clone())}else{Err(response["error"].as_str().unwrap_or("Scientific operation failed").into())}}
     fn apply_releases(&self,releases:Vec<Release>)->Result<(),String>{
@@ -84,7 +138,15 @@ impl Bridge {
             let mut params=json!({"_viewer_session":release.owner,"_science_role":if release.role==Role::Gaia{"gaia"}else if release.role==Role::Pro{"pro"}else{"view"}});
             if let Some(document)=release.document{params["_document_generation"]=document.into();}
             if let Some(epoch)=release.epoch{params["_role_epoch"]=epoch.into();}
-            if let Ok(mut slot)=self.process.lock(){if let Some(process)=slot.as_mut(){if let Err(error)=Self::exchange(process,operation,params).and_then(Self::result){failure=Some(error);if let Some(mut process)=slot.take(){stop(&mut process);}}}}
+            let result=self.exchange(operation,&params,false).and_then(|response|match response{
+                Some((response,_))=>Self::result(response).map(|_|()),
+                None=>Ok(()),
+            });
+            if let Err(error)=result{
+                failure=Some(error);
+                let process=self.process.lock().unwrap().take();
+                if let Some(process)=process{self.retire(process);}
+            }
             let mut artifacts=self.artifacts.lock().unwrap();
             artifacts.retain(|_,artifact|{
                 if release.close_view{artifact.pins.remove(&release.owner);}
@@ -111,12 +173,15 @@ impl Bridge {
         // Base-mode dependency tasks also own the worker; another window closing
         // a PRO/document lease must not terminate their pip process mid-install.
         // 极简依赖任务也持有 worker；其他窗口关闭不能中断正在运行的安装。
-        let busy={let mut slot=self.process.lock().unwrap();slot.as_mut().is_some_and(|process|Self::exchange(process,"environment_busy",json!({})).and_then(Self::result).is_ok_and(|value|value["active_jobs"].as_u64().unwrap_or(0)>0 || value["pending_results"].as_u64().unwrap_or(0)>0))};
+        let busy=self.exchange("environment_busy",&json!({}),false).ok().flatten()
+            .and_then(|(response,_)|Self::result(response).ok())
+            .is_some_and(|value|value["active_jobs"].as_u64().unwrap_or(0)>0 || value["pending_results"].as_u64().unwrap_or(0)>0);
         if !busy{self.stop_pending.store(false,Ordering::Release);self.stop_worker();}
     }
-    pub fn call(&self,operation:&str,params:Value)->Result<Value,String>{
+    pub fn call(&self,operation:&str,mut params:Value)->Result<Value,String>{
         if ["artifact_detach","release_owner","release_pro_owner","release_gaia_owner"].contains(&operation){return Err("Internal scientific lifecycle operation".into());}
         #[cfg(not(feature="pro"))] crate::mini_science(operation,&params)?;
+        bind_job_params(operation,&mut params)?;
         #[cfg(feature="pro")]
         let early_release={
             // A save owns the serial lock, so cancellation must signal it before
@@ -136,8 +201,7 @@ impl Bridge {
         if operation.starts_with("environment_") && operation!="environment_busy" {
             if operation=="environment_candidates"{return Ok(crate::environment::candidates(&self.python.lock().unwrap()));}
             if !["environment_info","environment_select"].contains(&operation){return Err("Unknown environment action".into());}
-            let mut slot=self.process.lock().map_err(|_|"Scientific worker lock failed")?;
-            let busy=if let Some(process)=slot.as_mut(){Self::exchange(process,"environment_busy",json!({})).and_then(Self::result)?}else{json!({"active_jobs":0,"installing":false})};
+            let busy=if let Some((response,_))=self.exchange("environment_busy",&json!({}),false)?{Self::result(response)?}else{json!({"active_jobs":0,"installing":false})};
             let active=busy["active_jobs"].as_u64().unwrap_or(0);
             let pending=busy["pending_results"].as_u64().unwrap_or(0);
             if operation=="environment_select" {
@@ -147,11 +211,10 @@ impl Bridge {
                 let mut value=crate::environment::probe(&candidate)?;
                 let resolved=PathBuf::from(value["executable"].as_str().ok_or("Python executable unavailable")?);
                 crate::environment::save(&self.environment_config,&resolved)?;
-                if let Some(mut process)=slot.take(){stop(&mut process);}*self.child.lock().unwrap()=None;
+                self.stop_worker();
                 *self.python.lock().unwrap()=resolved;
                 value["active_jobs"]=0.into();value["can_switch"]=true.into();value["selected"]=true.into();return Ok(value);
             }
-            drop(slot);
             let mut value=crate::environment::probe(&self.python.lock().unwrap())?;
             value["active_jobs"]=active.into();value["pending_results"]=pending.into();value["installing"]=busy["installing"].clone();value["can_switch"]=(active==0 && pending==0).into();return Ok(value);
         }
@@ -175,18 +238,45 @@ impl Bridge {
         #[cfg(feature="pro")]
         if operation=="persist_download"{return self.persist_download(&params,&owner);}
         #[cfg(feature="pro")]
-        if operation.starts_with("bridge_") || operation=="samp_bridge"{return self.bridge_command(operation,&params);}
-        let mut slot=self.process.lock().map_err(|_|"Scientific worker lock failed")?;
-        if slot.is_none() && ["job_cancel","job_status"].contains(&operation){return Ok(json!({"state":"cancelled","cancel_requested":true}));}
-        if slot.is_none(){*slot=Some(self.start()?);}
-        let response=match Self::exchange(slot.as_mut().unwrap(),operation,params.clone()){
-            Ok(response)=>response,Err(error)=>{if let Some(mut process)=slot.take(){stop(&mut process);}return Err(error);},
+        if operation.starts_with("bridge_") || operation=="samp_bridge"{return self.bridge_command(operation,&params,&owner);}
+        let polling=["job_cancel","job_status"].contains(&operation);
+        let job=if polling{Some(params["job_id"].as_str().ok_or("Scientific job ID is required")?)}else{None};
+        let mut known=false;
+        if let Some(id)=job {
+            let jobs=self.jobs.lock().unwrap();
+            if let Some(ticket)=jobs.iter().find(|ticket|ticket.id==id){
+                if !ticket.matches(&params){return Err("Job belongs to a different document or scientific role lease".into());}
+                known=true;
+                let current=self.process.lock().unwrap().as_ref().is_some_and(|process|ticket.worker.ptr_eq(&Arc::downgrade(&process.child)));
+                if !current{return Ok(worker_lost(ticket.delivered));}
+            }
+        }
+        let (response,worker)=match self.exchange(operation,&params,!polling){
+            Ok(Some(exchange))=>exchange,
+            Ok(None)=>return Ok(worker_lost(false)),
+            Err(_) if known=>return Ok(worker_lost(false)),
+            Err(error)=>return Err(error),
         };
+        if polling && response["error_category"]=="job_unavailable"{
+            return Ok(if known{json!({"state":"consumed","reason":"history_limit","cancel_requested":false})}
+                else{json!({"state":"failed","error_category":"job_unavailable","error":"Job is unavailable","cancel_requested":false})});
+        }
         let mut result=Self::result(response)?;let mut detached=vec![];
         self.register_artifacts(&mut result,&owner,&params,&mut detached)?;
         if !detached.is_empty(){
-            let response=Self::exchange(slot.as_mut().unwrap(),"artifact_detach",json!({"artifact_ids":detached}));
-            if response.and_then(Self::result).is_err(){if let Some(mut process)=slot.take(){stop(&mut process);}return Err("Failed to transfer scientific artifacts to the host".into());}
+            let transferred=self.exchange("artifact_detach",&json!({"artifact_ids":detached}),false).ok().flatten()
+                .is_some_and(|(response,_)|Self::result(response).is_ok());
+            if !transferred{return Err("Failed to transfer scientific artifacts to the host".into());}
+        }
+        if operation=="job_start" {
+            if let Some(id)=result["job_id"].as_str() {
+                let mut jobs=self.jobs.lock().unwrap();
+                jobs.push_back(JobTicket{id:id.into(),worker,tags:job_tags(&params),delivered:false});
+                if jobs.len()>MAX_JOB_TICKETS{jobs.pop_front();}
+            }
+        }
+        if operation=="job_status" && matches!(result["state"].as_str(),Some("completed"|"failed"|"cancelled"|"consumed")){
+            if let Some(ticket)=self.jobs.lock().unwrap().iter_mut().find(|ticket|Some(ticket.id.as_str())==job){ticket.delivered=true;}
         }
         Ok(result)
     }
@@ -268,12 +358,36 @@ impl Bridge {
         }Ok(())
     }
     #[cfg(feature="pro")]
-fn bridge_command(&self,operation:&str,params:&Value)->Result<Value,String>{
+    fn bridge_command(&self,operation:&str,params:&Value,owner:&str)->Result<Value,String>{
         let mut bus=self.bus.lock().unwrap();
         let action=if operation=="samp_bridge"{params["action"].as_str().unwrap_or("status")}else{operation.strip_prefix("bridge_").unwrap_or("")};
-        if action=="heartbeat"{bus.heartbeat=Some(Instant::now());return Ok(json!({"connected":true}));}
-        if action=="disconnect"{bus.heartbeat=None;bus.events.clear();return Ok(json!({"connected":false}));}
-        if action=="status" || action=="connect"{return Ok(json!({"connected":bus.heartbeat.is_some_and(|t|t.elapsed()<Duration::from_secs(15)),"transport":"local bridge over existing forwarded HTTP","hint":"Run fitsviewer samp-bridge --url <forwarded viewer URL> on the machine running TOPCAT/Aladin."}));}
+        bus.bridges.retain(|_,peer|peer.seen.elapsed()<Duration::from_secs(300));
+        if action=="start" && operation=="bridge_start" {
+            if bus.bridges.len()>=128 && !bus.bridges.contains_key(owner){return Err("Too many SAMP bridges".into());}
+            // Publish online status only after the CLI has connected to its Hub.
+            bus.bridges.insert(owner.to_owned(),BridgePeer{seen:Instant::now(),online:false});
+            return Ok(json!({"connected":false}));
+        }
+        if action=="stop" && operation=="bridge_stop" {
+            bus.bridges.remove(owner);
+            return Ok(json!({"connected":false}));
+        }
+        if action=="disconnect" {
+            bus.bridges.clear();
+            bus.events.clear();
+            return Ok(json!({"connected":false}));
+        }
+        // Only start can register a bridge. A disconnected instance gets a stop
+        // command on its next control request, even after a new bridge starts.
+        if ["heartbeat","poll","publish"].contains(&action) {
+            let Some(peer)=bus.bridges.get_mut(owner) else {
+                return Ok(json!({"connected":false,"command":"disconnect"}));
+            };
+            peer.seen=Instant::now();
+            peer.online=true;
+            if action=="heartbeat"{return Ok(json!({"connected":true}));}
+        }
+        if action=="status" || action=="connect"{return Ok(json!({"connected":bus.bridges.values().any(|peer|peer.online && peer.seen.elapsed()<Duration::from_secs(15)),"transport":"local bridge over existing forwarded HTTP","hint":"Run fitsviewer samp-bridge --url <forwarded viewer URL> on the machine running TOPCAT/Aladin."}));}
         if action=="poll" || action=="events"{
             let after=params["after"].as_u64().unwrap_or(0);let direction=if action=="poll"{"to_hub"}else{"from_hub"};
             return Ok(json!({"events":bus.events.iter().filter(|e|e["sequence"].as_u64().unwrap_or(0)>after && e["direction"]==direction).collect::<Vec<_>>(),"latest":bus.sequence}));
@@ -304,8 +418,10 @@ fn bridge_command(&self,operation:&str,params:&Value)->Result<Value,String>{
     pub fn artifact_owned(&self,id:&str,owner:&str)->bool{self.artifacts.lock().is_ok_and(|artifacts|artifacts.get(id).is_some_and(|artifact|artifact.owner==owner && artifact.path.is_file()))}
     pub fn claim(&self,id:&str,owner:&str,generation:Option<u64>)->Result<(),String>{let _guard=self.serial.lock().map_err(|_|"Scientific session lock failed")?;if self.stopping.load(Ordering::Acquire){return Err("Scientific host has stopped".into());}let mut params=json!({"_viewer_session":owner});if let Some(generation)=generation{params["_document_generation"]=generation.into();}self.sessions.lock().unwrap().prepare("artifact_refs",&params)?;self.pin_paths(owner,&[json!(format!("artifact:{id}"))],false)}
     fn stop_worker(&self){
-        if let Ok(mut slot)=self.process.try_lock(){if let Some(mut process)=slot.take(){stop(&mut process);}}
-        if let Ok(mut owned)=self.child.lock(){if let Some((child,tree))=owned.take(){if let Ok(mut tree)=tree.lock(){tree.stop();}if let Ok(mut child)=child.lock(){let _=child.kill();let _=child.wait();}}}
+        let process=self.process.try_lock().ok().and_then(|mut slot|slot.take());
+        let owned=self.child.lock().ok().and_then(|mut child|child.take());
+        if let Some(process)=process{stop(process,true);}
+        else if let Some((child,tree))=owned{terminate(&child,&tree);}
         self.cleanup_unregistered();
     }
     fn cleanup_unregistered(&self){
@@ -324,13 +440,72 @@ fn bridge_command(&self,operation:&str,params:&Value)->Result<Value,String>{
         if std::fs::read_to_string(self.cache.join(".owner")).ok().as_deref()==Some(&self.instance) && self.cache.file_name().is_some_and(|n|n.to_string_lossy()==self.instance){let _=std::fs::remove_dir_all(&self.cache);}
     }
 }
-fn stop(process:&mut Process){
-    let _=process.input.write_all(b"{\"operation\":\"shutdown\"}\n");let _=process.input.flush();
-    if let Ok(mut child)=process.child.lock(){for _ in 0..10{if child.try_wait().ok().flatten().is_some(){break;}std::thread::sleep(Duration::from_millis(30));}}
-    if let Ok(mut tree)=process.tree.lock(){tree.stop();}
-    if let Ok(mut child)=process.child.lock(){let _=child.kill();let _=child.wait();}
+fn exchange_pipes(input:&mpsc::Sender<Request>,output:&mpsc::Receiver<PipeResult<String>>,bytes:Vec<u8>,timeout:Duration)->Result<Value,String>{
+    let deadline=Instant::now()+timeout;
+    let (written,write_reply)=mpsc::channel();
+    input.send(Request{bytes,written}).map_err(|_|"Scientific worker input stopped")?;
+    let wait_error=|phase,&error:&mpsc::RecvTimeoutError|match error{
+        mpsc::RecvTimeoutError::Timeout=>format!("Scientific worker timed out {phase}"),
+        mpsc::RecvTimeoutError::Disconnected=>format!("Scientific worker stopped {phase}"),
+    };
+    write_reply.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|error|wait_error("writing its request",&error))??;
+    let remaining=deadline.checked_duration_since(Instant::now()).ok_or("Scientific worker timed out awaiting its response")?;
+    let line=output.recv_timeout(remaining).map_err(|error|wait_error("reading its response",&error))??;
+    serde_json::from_str(&line).map_err(|e|format!("Invalid scientific response: {e}"))
+}
+fn worker_lost(delivered:bool)->Value{
+    if delivered{return json!({"state":"consumed","reason":"worker_lost","cancel_requested":false});}
+    json!({"state":"failed","error_category":"worker_lost","error":"Scientific worker stopped before delivering the job result","cancel_requested":false})
+}
+fn stop(process:Process,graceful:bool){
+    if graceful{
+        let (written,_reply)=mpsc::channel();
+        let _=process.input.send(Request{bytes:b"{\"operation\":\"shutdown\"}\n".to_vec(),written});
+        for _ in 0..10{
+            if process.child.lock().unwrap().try_wait().ok().flatten().is_some(){break;}
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    terminate(&process.child,&process.tree);
+}
+fn terminate(child:&OwnedChild,tree:&OwnedTree){
+    if let Ok(mut tree)=tree.lock(){tree.stop();}
+    if let Ok(mut child)=child.lock(){let _=child.kill();let _=child.wait();}
 }
 impl Drop for Bridge{fn drop(&mut self){self.shutdown();}}
+
+#[cfg(all(test,feature="pro"))]
+mod bridge_tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_revokes_registered_bridges_without_stopping_a_later_instance() {
+        let root=std::env::temp_dir().join(format!("fv-samp-{}",uuid::Uuid::new_v4()));
+        let bridge=Bridge::new(None,&root,root.join("cache"));
+        let call=|operation:&str,owner:&str,params:Value|bridge.bridge_command(operation,&params,owner).unwrap();
+        let status=||call("samp_bridge","browser",json!({"action":"status"}))["connected"].clone();
+
+        call("bridge_start","old",json!({}));
+        assert_eq!(status(),false);
+        call("bridge_heartbeat","old",json!({}));
+        assert_eq!(status(),true);
+        call("samp_bridge","browser",json!({"action":"send","mtype":"image.load.fits"}));
+        call("samp_bridge","browser",json!({"action":"disconnect"}));
+        assert_eq!(status(),false);
+        for operation in ["bridge_heartbeat","bridge_poll","bridge_publish"] {
+            assert_eq!(call(operation,"old",json!({}))["command"],"disconnect");
+        }
+        assert_eq!(status(),false);
+        call("bridge_start","new",json!({}));
+        call("bridge_heartbeat","new",json!({}));
+        assert_eq!(call("bridge_poll","new",json!({"after":0}))["events"],json!([]));
+        call("bridge_stop","old",json!({}));
+        assert_eq!(status(),true);
+        call("bridge_stop","new",json!({}));
+        assert_eq!(status(),false);
+    }
+}
 
 #[cfg(all(test,feature="pro"))]
 mod download_tests {

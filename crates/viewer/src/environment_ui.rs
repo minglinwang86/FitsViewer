@@ -44,7 +44,6 @@ impl Environment {
     }
     pub fn ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,client:&Client,generation:u64){
         if !self.info_requested{self.info_requested=true;self.busy=true;client.request_labeled(ctx,generation,"environment_info","environment.info",json!({}));client.request_labeled(ctx,generation,"environment_candidates","environment.candidates",json!({}));}
-        ui.strong(t("Scientific Python environment"));
         if self.info.is_null(){ui.label(t("Inspect the active environment before selecting or installing packages."));}
         else{
             let python=self.info["python"].as_str().or_else(||self.info["executable"].as_str()).unwrap_or("");

@@ -11,6 +11,9 @@ struct ApertureDrag {index:usize,origin:[f64;2],original:Aperture,kind:DragKind,
 const MIN_RADIUS:f64=0.1;
 const MAX_RADIUS:f64=9_999.8;
 const MAX_SKY_RADIUS:f64=10_000.;
+/// Undo snapshot: geometry plus the selection that was active when it was taken.
+/// 撤销快照同时保存几何与当时的选中索引。
+type Snapshot=(Vec<Aperture>,Option<usize>);
 #[derive(Clone)]
 pub struct Regions {
     pub open:bool,pub tool:Tool,pub apertures:Vec<Aperture>,pub results:Vec<Option<Measurement>>,pub selected:Option<usize>,
@@ -18,7 +21,7 @@ pub struct Regions {
     pub paste_mode:String,pub need_sky_paste:bool,pub needs_measure:bool,pub source:String,
     pub wcs_override:Option<String>,pub need_growth:Option<Vec<f64>>,
     pub preview_template:Option<RegionTemplate>,pub auto_confirm:bool,pub profile_request:Option<serde_json::Value>,geometry_editor:String,template_io_path:String,
-    history:Vec<Vec<Aperture>>,redo:Vec<Vec<Aperture>>,use_noise:bool,gain:f64,read_noise:f64,
+    history:Vec<Snapshot>,redo:Vec<Snapshot>,use_noise:bool,gain:f64,read_noise:f64,
     pub need_batch_measure:bool,pub error_path:String,pub growth:Vec<(f64,Measurement)>,pub growth_open:bool,copy_background:bool,copy_exclusions:bool,copy_options:bool,
     pub error_hdu:Option<usize>,pub error_kind:ErrorKind,pub error_same_file:bool,pub revision:u64,pub measurement_pending:bool,
     pub uncertainty_source:serde_json::Value,
@@ -48,7 +51,7 @@ impl Regions {
         else {self.changed();}
     }
     pub fn editing(&self)->bool {self.tool!=Tool::Pan}
-    fn remember(&mut self){self.history.push(self.apertures.clone());if self.history.len()>16{self.history.remove(0);}self.redo.clear();}
+    fn remember(&mut self){self.history.push((self.apertures.clone(),self.selected));if self.history.len()>16{self.history.remove(0);}self.redo.clear();}
     fn changed(&mut self){self.revision=self.revision.saturating_add(1);self.results.resize(self.apertures.len(),None);self.results.fill(None);self.growth.clear();self.need_growth=None;self.need_batch_measure=false;self.needs_measure=true;self.uncertainty_source=serde_json::Value::Null;}
     // Geometry edits invalidate only their own result. The shared revision still
     // rejects every in-flight reply produced before the edit.
@@ -94,6 +97,14 @@ impl Regions {
         if same_aperture(&self.apertures[index],&aperture){return Ok(());}
         self.remember();self.apertures[index]=aperture;self.drag=None;self.edited(index);Ok(())
     }
+    /// Renaming never alters pixel geometry, revision, undo history or cached photometry.
+    /// 重命名不改变像素几何、revision 与既有测光结果，也不重复请求后端。
+    pub fn rename_selected(&mut self,name:String)->Result<(),String>{
+        if name.chars().count()>128{return Err("Aperture name is too long".into());}
+        let index=self.selected.filter(|&i|i<self.apertures.len()).ok_or("Select an aperture first")?;
+        self.apertures[index].name=name;
+        Ok(())
+    }
     /// Centers are zero-based and clamped to the image. Source/background masks
     /// translate together; a source resize never discards custom exclusions.
     /// 中心使用零基像素并限制在图像内；源区、背景和掩码同步平移。
@@ -113,8 +124,28 @@ impl Regions {
         let aperture=translated_aperture(&self.apertures[index],center[0]-original[0],center[1]-original[1]);
         self.replace_selected(aperture)
     }
-    fn undo(&mut self){if let Some(state)=self.history.pop(){self.redo.push(std::mem::replace(&mut self.apertures,state));self.selected=(!self.apertures.is_empty()).then_some(0);self.drag=None;self.geometry_editor.clear();self.changed();}}
-    fn redo(&mut self){if let Some(state)=self.redo.pop(){self.history.push(std::mem::replace(&mut self.apertures,state));self.selected=(!self.apertures.is_empty()).then_some(0);self.drag=None;self.geometry_editor.clear();self.changed();}}
+    fn undo(&mut self){if let Some(state)=self.history.pop(){let current=self.restore(state);self.redo.push(current);}}
+    fn redo(&mut self){if let Some(state)=self.redo.pop(){let current=self.restore(state);self.history.push(current);}}
+    /// Restore a snapshot, keeping results only for geometrically identical apertures.
+    /// The revision still advances so late replies for the replaced state are rejected.
+    /// 恢复快照：仅几何未变的孔径保留既有测光；revision 递增以拒绝迟到回包。
+    fn restore(&mut self,(apertures,selected):Snapshot)->Snapshot{
+        let previous=std::mem::replace(&mut self.apertures,apertures);let previous_selected=self.selected;
+        let mut old=std::mem::take(&mut self.results);old.resize(previous.len(),None);
+        let mut used=vec![false;previous.len()];
+        let results:Vec<Option<Measurement>>=self.apertures.iter().enumerate().map(|(index,aperture)|{
+            let matched=if index<previous.len() && !used[index] && same_aperture(&previous[index],aperture){Some(index)}
+                else{(0..previous.len()).find(|&j|!used[j] && same_aperture(&previous[j],aperture))};
+            matched.and_then(|j|{used[j]=true;old[j].take()})
+        }).collect();
+        self.results=results;
+        self.selected=if self.apertures.is_empty(){None}else{selected.map(|i|i.min(self.apertures.len()-1))};
+        self.drag=None;self.geometry_editor.clear();self.revision=self.revision.saturating_add(1);
+        self.growth.clear();self.need_growth=None;self.need_batch_measure=false;
+        self.needs_measure=self.selected.is_some_and(|i|self.results.get(i).is_none_or(Option::is_none));
+        if self.results.iter().all(Option::is_none){self.uncertainty_source=serde_json::Value::Null;}
+        (previous,previous_selected)
+    }
     fn delete_shortcut(&mut self,ctx:&egui::Context)->bool{
         if ctx.wants_keyboard_input() || self.drag.is_some() || self.selected.is_none(){return false;}
         let delete=ctx.input_mut(|input|input.consume_key(egui::Modifiers::NONE,egui::Key::Delete) || input.consume_key(egui::Modifiers::NONE,egui::Key::Backspace));
@@ -186,23 +217,39 @@ if pro{ui.horizontal_wrapped(|ui|{for (tool,label) in [(Tool::Ellipse,"Ellipse")
             let current=image.unwrap();
             ui.horizontal_wrapped(|ui|{
                 let ready=if pro{!self.apertures.is_empty()}else{self.selected.is_some_and(|index|index<self.apertures.len())};
-                if ui.add_enabled(ready && !self.measurement_pending && self.error_source_ready(current),egui::Button::new(crate::i18n::t(if pro{"Measure all apertures"}else{"Measure selected aperture"}))).clicked(){if pro || self.has_error_map(){self.need_batch_measure=true;self.needs_measure=false;}else{self.needs_measure=true;}}
+                let measure_gate=if self.measurement_pending{Err(crate::i18n::t("Measuring…"))}
+                    else if !ready{Err(crate::i18n::t("Select an aperture first"))}
+                    else if !self.error_source_ready(current){Err(crate::i18n::t("Choose an uncertainty HDU and sigma, variance or ivar explicitly."))}
+                    else{Ok(())};
+                if crate::ui_style::gated_button(ui,crate::i18n::t(if pro{"Measure all apertures"}else{"Measure selected aperture"}),measure_gate,true,Some(crate::icons::Icon::Play)).clicked(){if pro || self.has_error_map(){self.need_batch_measure=true;self.needs_measure=false;}else{self.needs_measure=true;}}
                 #[cfg(feature="pro")]
                 if pro{let circle=self.selected.and_then(|index|self.apertures.get(index)).is_some_and(|aperture|matches!(aperture.shape,Shape::Circle{..}));
-                    if ui.add_enabled(circle && !self.measurement_pending && self.error_source_ready(current),egui::Button::new(crate::i18n::t("Growth curve of selected circle"))).clicked(){self.request_growth(current);}
+                    let growth_gate=if self.measurement_pending{Err(crate::i18n::t("Measuring…"))}
+                        else if !circle{Err(crate::i18n::t("Select a circular aperture"))}
+                        else if !self.error_source_ready(current){Err(crate::i18n::t("Choose an uncertainty HDU and sigma, variance or ivar explicitly."))}
+                        else{Ok(())};
+                    if crate::ui_style::gated_button(ui,crate::i18n::t("Growth curve of selected circle"),growth_gate,false,None).clicked(){self.request_growth(current);}
                 }
             });
             if self.measurement_pending{ui.horizontal(|ui|{ui.spinner();ui.label(crate::i18n::t("Measuring…"));});}
             if !self.message.is_empty(){ui.add(egui::Label::new(crate::i18n::t(&self.message)).wrap());}
-            if self.has_error_map() && !self.error_source_ready(current){ui.label(crate::i18n::t("Choose an uncertainty HDU and sigma, variance or ivar explicitly."));}
+            if self.has_error_map() && !self.error_source_ready(current){ui.colored_label(ui.visuals().warn_fg_color,crate::i18n::t("Choose an uncertainty HDU and sigma, variance or ivar explicitly."));}
 
             self.result_ui(ui,ctx,image);
             self.selection_ui(ui,image.unwrap());
 
             egui::CollapsingHeader::new(crate::i18n::t("Defaults for new apertures")).id_salt("aperture-defaults").default_open(self.apertures.is_empty()).show(ui,|ui|{
-                ui.horizontal_wrapped(|ui|{ui.label(crate::i18n::t("Radius"));ui.add(egui::DragValue::new(&mut self.radius).range(0.1..=512.).speed(0.1));ui.label(crate::i18n::t("Sky ring"));ui.add(egui::DragValue::new(&mut self.inner).range(0.2..=1024.).speed(0.1));ui.add(egui::DragValue::new(&mut self.outer).range(0.3..=2048.).speed(0.1));});
-                #[cfg(feature="pro")]
-                if pro{ui.horizontal_wrapped(|ui|{ui.label(crate::i18n::t("Path width / background gap / width"));ui.add(egui::DragValue::new(&mut self.width).range(0.1..=256.));ui.add(egui::DragValue::new(&mut self.gap).range(0.0..=256.));ui.add(egui::DragValue::new(&mut self.background_width).range(0.1..=256.));});}
+                egui::Grid::new("aperture-default-grid").num_columns(2).spacing(egui::vec2(8.,4.)).show(ui,|ui|{
+                    ui.label(crate::i18n::t("Radius"));ui.add(egui::DragValue::new(&mut self.radius).range(0.1..=512.).speed(0.1));ui.end_row();
+                    ui.label(crate::i18n::t("Inner radius"));ui.add(egui::DragValue::new(&mut self.inner).range(0.2..=1024.).speed(0.1));ui.end_row();
+                    ui.label(crate::i18n::t("Outer radius"));ui.add(egui::DragValue::new(&mut self.outer).range(0.3..=2048.).speed(0.1));ui.end_row();
+                    #[cfg(feature="pro")]
+                    if pro{
+                        ui.label(crate::i18n::t("Path width"));ui.add(egui::DragValue::new(&mut self.width).range(0.1..=256.));ui.end_row();
+                        ui.label(crate::i18n::t("Background gap"));ui.add(egui::DragValue::new(&mut self.gap).range(0.0..=256.));ui.end_row();
+                        ui.label(crate::i18n::t("Background width"));ui.add(egui::DragValue::new(&mut self.background_width).range(0.1..=256.));ui.end_row();
+                    }
+                });
             });
             egui::CollapsingHeader::new(crate::i18n::t("Explicit uncertainty model")).id_salt("Explicit uncertainty model").show(ui,|ui|{
                 let mut changed=ui.checkbox(&mut self.use_noise,crate::i18n::t("Poisson + read noise in electron units")).changed();
@@ -274,9 +321,19 @@ if pro{
             if let Some(result)=self.selected.and_then(|i|self.results.get(i)).and_then(|r|r.as_ref()){
                 if let Some(image)=image{let unit=header_unit(&image.info.header);ui.label(format!("{}: {}",crate::i18n::t("Flux unit"),if unit.is_empty(){crate::i18n::t("unit unknown")}else{unit.as_str()}));}
                 if let Some(hdu)=self.uncertainty_source["hdu"].as_u64(){ui.label(format!("{}: {}",crate::i18n::t("Uncertainty HDU"),hdu));}
-                ui.label(format!("{} {:0.4} px² · {} {:0.8e}",crate::i18n::t("Area"),result.effective_area,crate::i18n::t("Weighted sum"),result.aperture_sum));
-                ui.label(format!("{} {} · {} {:0.8e}",crate::i18n::t("Background"),result.background_per_pixel.map(|v|format!("{v:0.6}")).unwrap_or_else(||crate::i18n::t("not subtracted").into()),crate::i18n::t("Net weighted sum"),result.net_flux));
-                ui.label(format!("{} {} · SNR {}",crate::i18n::t("Error"),result.total_error.map(|v|format!("{v:0.6e}")).unwrap_or_else(||crate::i18n::t("not computed").into()),result.snr.map(|v|format!("{v:0.3}")).unwrap_or_else(||crate::i18n::t("not computed").into())));
+                // Numeric values share a monospace column so digits and exponents align.
+                // 数值统一等宽两列排版，便于对齐有效数字与指数。
+                crate::ui_style::card_frame(ui.ctx()).show(ui,|ui|{
+                    egui::Grid::new("aperture-result-values").num_columns(2).spacing(egui::vec2(12.,4.)).show(ui,|ui|{
+                        let row=|ui:&mut egui::Ui,label:&str,value:String|{ui.label(crate::i18n::t(label));ui.label(egui::RichText::new(value).monospace());ui.end_row();};
+                        row(ui,"Area",format!("{:0.4} px²",result.effective_area));
+                        row(ui,"Weighted sum",format!("{:0.8e}",result.aperture_sum));
+                        row(ui,"Background",result.background_per_pixel.map(|v|format!("{v:0.6}")).unwrap_or_else(||crate::i18n::t("not subtracted").into()));
+                        row(ui,"Net weighted sum",format!("{:0.8e}",result.net_flux));
+                        row(ui,"Error",result.total_error.map(|v|format!("{v:0.6e}")).unwrap_or_else(||crate::i18n::t("not computed").into()));
+                        row(ui,"SNR",result.snr.map(|v|format!("{v:0.3}")).unwrap_or_else(||crate::i18n::t("not computed").into()));
+                    });
+                });
                 for flag in &result.flags{ui.weak(crate::i18n::t(flag));}
                 if ui.button(crate::i18n::t("Export current result / Copy JSON")).clicked(){if let Some(image)=image{let params=self.measurement_params(image,false);
                     let text=serde_json::to_string_pretty(&serde_json::json!({"schema":1,"coordinates":"zero_based_pixels","revision":self.revision,"path":image.info.path,"hdu":image.info.hdu,"BUNIT":header_unit(&image.info.header),"error_path":params["error_path"],"error_hdu":params["error_hdu"],"error_kind":params["error_kind"],"error_same_file":self.error_same_file,"resolved_uncertainty_source":self.uncertainty_source,"aperture":self.apertures[self.selected.unwrap()],"measurement":result,"options":self.options})).unwrap_or_default();ctx.copy_text(text);}}
@@ -291,12 +348,12 @@ if pro{
         }}
     }
     fn selection_ui(&mut self,ui:&mut egui::Ui,image:&FitsImage){
-        ui.group(|ui|{
+        crate::ui_style::card_frame(ui.ctx()).show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.strong(crate::i18n::t("Selected aperture"));
-                if ui.add_enabled(self.selected.is_some_and(|i|i<self.apertures.len()),egui::Button::new(crate::i18n::t("Delete selected aperture"))).on_hover_text(crate::i18n::t("Delete / Backspace; text fields keep their normal editing keys")).clicked(){self.delete_selected();}
+                if crate::ui_style::danger_button(ui,self.selected.is_some_and(|i|i<self.apertures.len()),crate::i18n::t("Delete selected aperture")).on_hover_text(crate::i18n::t("Delete / Backspace; text fields keep their normal editing keys")).clicked(){self.delete_selected();}
             });
-            if ui.add_enabled(!self.apertures.is_empty() || !self.draft.is_empty(),egui::Button::new(crate::i18n::t("Clear all apertures"))).clicked(){self.clear_all();}
+            if crate::ui_style::danger_button(ui,!self.apertures.is_empty() || !self.draft.is_empty(),crate::i18n::t("Clear all apertures")).clicked(){self.clear_all();}
             if self.apertures.is_empty(){ui.weak(crate::i18n::t("Choose Circle, then click the image to add an aperture."));}
             else{
                 let mut selected=self.selected;
@@ -304,8 +361,11 @@ if pro{
                 egui::ComboBox::from_id_salt("selected-aperture").selected_text(label).show_ui(ui,|ui|{for (index,aperture) in self.apertures.iter().enumerate(){ui.selectable_value(&mut selected,Some(index),&aperture.name);}});
                 if let Some(index)=selected.filter(|&i|i<self.apertures.len()){let _=self.select_aperture(index);}
                 if let Some(index)=self.selected.filter(|&i|i<self.apertures.len()){
-                    let mut aperture=self.apertures[index].clone();
-                    if ui.add(egui::TextEdit::singleline(&mut aperture.name).char_limit(128).hint_text(crate::i18n::t("Aperture name"))).changed(){if let Err(error)=self.replace_selected(aperture){self.message=error;}}
+                    let mut name=self.apertures[index].name.clone();
+                    ui.horizontal(|ui|{
+                        ui.label(crate::i18n::t("Name"));
+                        if ui.add(egui::TextEdit::singleline(&mut name).char_limit(128).hint_text(crate::i18n::t("Aperture name"))).changed(){if let Err(error)=self.rename_selected(name){self.message=error;}}
+                    });
                     if let Shape::Circle{center,radius}=&self.apertures[index].shape{
                         let mut center=[center[0]+1.,center[1]+1.];let mut radius=*radius;let mut changed=false;
                         ui.horizontal_wrapped(|ui|{
@@ -628,7 +688,8 @@ mod measurement_input_tests{
         assert_eq!(regions.apertures.iter().map(|a|a.name.as_str()).collect::<Vec<_>>(),vec!["first","last"]);
         assert_eq!(regions.results.iter().map(|r|r.as_ref().unwrap().net_flux).collect::<Vec<_>>(),vec![11.,33.]);
         assert_eq!(regions.selected,Some(1));assert!(!regions.needs_measure);assert!(regions.measurement_pending);assert!(regions.revision>revision);
-        regions.undo();assert_eq!(regions.apertures[1].name,"middle");assert_eq!(regions.apertures.len(),3);assert!(regions.results.iter().all(Option::is_none));
+        regions.undo();assert_eq!(regions.apertures[1].name,"middle");assert_eq!(regions.apertures.len(),3);assert_eq!(regions.selected,Some(1));
+        assert_eq!(regions.results.iter().map(|r|r.as_ref().map(|m|m.net_flux)).collect::<Vec<_>>(),vec![Some(11.),None,Some(33.)]);
         regions.redo();assert_eq!(regions.apertures.len(),2);regions.delete_selected();regions.delete_selected();assert!(regions.apertures.is_empty());assert!(regions.results.is_empty());assert_eq!(regions.selected,None);assert!(!regions.needs_measure);assert!(!regions.delete_selected());
     }
 
@@ -701,5 +762,34 @@ mod measurement_input_tests{
         ctx.memory_mut(|memory|memory.surrender_focus(text_id));
         let _=ctx.run(key(egui::Key::Delete),|ctx|{assert!(!ctx.wants_keyboard_input());assert!(regions.delete_shortcut(ctx));});assert!(regions.apertures.is_empty());
     }
-}
 
+    #[test]
+    fn renaming_aperture_preserves_revision_history_and_cached_result(){
+        let image=drag_image();let mut regions=Regions::default();regions.on_image(&image);regions.add_aperture(circle("source",[20.,20.]));
+        regions.measure_selected(&image);
+        assert!(regions.results[0].is_some());
+        let revision=regions.revision;let history=regions.history.len();
+        regions.rename_selected("SN 2026aaiv".into()).unwrap();
+        assert_eq!(regions.apertures[0].name,"SN 2026aaiv");
+        assert_eq!(regions.revision,revision);
+        assert_eq!(regions.history.len(),history);
+        assert!(regions.results[0].is_some());
+        assert!(!regions.needs_measure && !regions.need_batch_measure);
+    }
+
+    #[test]
+    fn undo_redo_restore_selection_and_keep_unchanged_results(){
+        let image=drag_image();let mut regions=Regions::default();regions.on_image(&image);
+        for (name,center) in [("a",[10.,10.]),("b",[30.,30.]),("c",[50.,50.])]{regions.add_aperture(circle(name,center));}
+        regions.select_aperture(2).unwrap();regions.move_selected([52.,50.],&image).unwrap();
+        regions.results=vec![Some(marker(1.)),Some(marker(2.)),Some(marker(3.))];regions.select_aperture(0).unwrap();
+        let revision=regions.revision;regions.undo();
+        assert_eq!(regions.selected,Some(2));assert!(regions.revision>revision);
+        assert_eq!(shape_center(&regions.apertures[2].shape),[50.,50.]);
+        assert_eq!(regions.results.iter().map(|r|r.as_ref().map(|m|m.net_flux)).collect::<Vec<_>>(),vec![Some(1.),Some(2.),None]);
+        assert!(regions.needs_measure);
+        regions.results[2]=Some(marker(4.));let revision=regions.revision;regions.redo();
+        assert_eq!(regions.selected,Some(0));assert!(regions.revision>revision);assert!(!regions.needs_measure);
+        assert_eq!(regions.results.iter().map(|r|r.as_ref().map(|m|m.net_flux)).collect::<Vec<_>>(),vec![Some(1.),Some(2.),None]);
+    }
+}

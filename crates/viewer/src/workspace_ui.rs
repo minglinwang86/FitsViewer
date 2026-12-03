@@ -4,7 +4,7 @@ use eframe::egui::{self, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::{BTreeMap,BTreeSet};
 use crate::i18n::t;
 
-pub(crate) const CONTROL: f32 = 24.;
+pub(crate) use crate::icons::{CONTROL, Icon, icon_button, information};
 const GAP: f32 = 6.;
 const SNAP: f32 = 24.;
 // Layout keys include a task suffix; retain that full key for independent sizes.
@@ -19,40 +19,26 @@ pub(crate) enum Page { Tool, Coordinates, Photometry, Growth, Preview, Files, Se
 impl Page {
     pub const ALL: [Self; 10] = [Self::Tool,Self::Coordinates,Self::Photometry,Self::Growth,Self::Preview,Self::Files,Self::Secondary,Self::Histogram,Self::Settings,Self::Header];
     pub fn title(self)->&'static str {match self {
-        Self::Tool=>"Current tool",Self::Coordinates=>"Coordinates",Self::Photometry=>"Aperture photometry",Self::Growth=>"Aperture growth curve",Self::Preview=>"Result preview",Self::Files=>"Add multiple files",Self::Secondary=>"Secondary view",Self::Histogram=>"Histogram",Self::Settings=>"Viewer tools",Self::Header=>"FITS header",
+        Self::Tool=>"Current tool",Self::Coordinates=>"Coordinates",Self::Photometry=>"Aperture photometry",Self::Growth=>"Aperture growth curve",Self::Preview=>"Result preview",Self::Files=>"Add multiple files",Self::Secondary=>"Secondary view",Self::Histogram=>"Histogram",Self::Settings=>"Settings",Self::Header=>"FITS header",
     }}
-    fn short(self)->&'static str {match self {Self::Tool=>"Fx",Self::Coordinates=>"RA",Self::Photometry=>"A",Self::Growth=>"G",Self::Preview=>"Pv",Self::Files=>"F",Self::Secondary=>"2",Self::Histogram=>"H",Self::Settings=>"S",Self::Header=>"i"}}
+    fn icon(self)->Icon {match self {
+        Self::Tool=>Icon::Tool,Self::Coordinates=>Icon::Coordinates,Self::Photometry=>Icon::Photometry,Self::Growth=>Icon::Growth,Self::Preview=>Icon::Preview,Self::Files=>Icon::Files,Self::Secondary=>Icon::Secondary,Self::Histogram=>Icon::Histogram,Self::Settings=>Icon::Settings,Self::Header=>Icon::Header,
+    }}
     fn from_id(id:&str)->Option<Self>{Self::ALL.into_iter().find(|page|format!("{page:?}")==id)}
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Icon { Up, Down, More, Fold, Expand, Float, Dock, Close }
-
-/// All actions use the same hit box and geometric center, independent of font baseline.
-pub(crate) fn icon_button(ui:&mut egui::Ui,icon:Icon,label:&str)->egui::Response {
-    let response=ui.allocate_response(Vec2::splat(CONTROL.max(ui.spacing().interact_size.y)),Sense::click());
-    let visuals=ui.style().interact(&response);
-    ui.painter().rect_filled(response.rect,3.,visuals.weak_bg_fill);
-    ui.painter().rect_stroke(response.rect,3.,visuals.bg_stroke,egui::StrokeKind::Inside);
-    let center=response.rect.center();let stroke=Stroke::new(1.5_f32,visuals.fg_stroke.color);
-    let segment=|a:Vec2,b:Vec2|{ui.painter().line_segment([center+a,center+b],stroke);};
-    match icon {
-        Icon::Up|Icon::Down=>{let d=if matches!(icon,Icon::Up){-1.}else{1.};segment(egui::vec2(0.,-5.*d),egui::vec2(0.,5.*d));segment(egui::vec2(-4.,d),egui::vec2(0.,5.*d));segment(egui::vec2(0.,5.*d),egui::vec2(4.,d));},
-        Icon::Fold=>{segment(egui::vec2(-4.,-2.),egui::vec2(0.,2.));segment(egui::vec2(0.,2.),egui::vec2(4.,-2.));},
-        Icon::Expand=>{segment(egui::vec2(-2.,-4.),egui::vec2(2.,0.));segment(egui::vec2(2.,0.),egui::vec2(-2.,4.));},
-        Icon::More=>{for x in [-4.,0.,4.]{ui.painter().circle_filled(center+egui::vec2(x,0.),1.2,stroke.color);}},
-        Icon::Close=>{segment(egui::vec2(-3.5,-3.5),egui::vec2(3.5,3.5));segment(egui::vec2(-3.5,3.5),egui::vec2(3.5,-3.5));},
-        Icon::Float|Icon::Dock=>{let rect=Rect::from_center_size(center,egui::vec2(11.,10.));ui.painter().rect_stroke(rect,1.,stroke,egui::StrokeKind::Inside);segment(egui::vec2(-5.5,-2.),egui::vec2(5.5,-2.));if matches!(icon,Icon::Dock){segment(egui::vec2(1.,-2.),egui::vec2(1.,5.));}else{segment(egui::vec2(1.,1.),egui::vec2(6.,-4.));}},
+fn page_heading(page:Page,operation:&str,spectrum:bool)->String {
+    if page!=Page::Tool || !spectrum {return t(page.title()).into();}
+    let (op,task)=operation.split_once(':').unwrap_or((operation,""));
+    match op {
+        "spectral_candidates"=>t("Spectral lines").into(),
+        "spectral_analysis"=>{
+            let label=match task {"Fit"=>"Model fit","Display"=>"Display","Measure"=>"Measure","Process"=>"Process","Compare"=>"Compare",_=>""};
+            if label.is_empty(){t("Spectral analysis").into()}else{format!("{} · {}",t("Spectral analysis"),t(label))}
+        }
+        "samp"=>"SAMP".into(),
+        _=>t(page.title()).into(),
     }
-    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,ui.is_enabled(),label));
-    response.on_hover_text(label)
-}
-
-pub(crate) fn information(ui:&mut egui::Ui,id:impl std::hash::Hash,body:impl FnOnce(&mut egui::Ui)) {
-    ui.push_id(id,|ui|{
-        let response=icon_button(ui,Icon::More,t("Info"));
-        egui::Popup::menu(&response).style(crate::ui_style::menu_style).show(|ui|{ui.set_max_width(360.);body(ui);});
-    });
 }
 
 /// Center on the complete frame, reserving the larger action strip on both sides.
@@ -207,30 +193,32 @@ impl Dock {
         let panel=side.show(ctx,|ui|{
             crate::ribbon::align_controls(ui);ui.spacing_mut().item_spacing=egui::vec2(4.,GAP);
             if collapsed {
-                if icon_button(ui,Icon::Expand,t("Expand work area")).clicked(){collapsed=false;}
+                if icon_button(ui,Icon::RailExpand,t("Expand work area")).clicked(){collapsed=false;}
                 ui.strong("PRO");
                 for page in self.order.iter().copied().filter(|page|requested.contains(page)) {
-                    if ui.add_sized([CONTROL,CONTROL],egui::Button::new(page.short())).on_hover_text(t(page.title())).clicked(){actions.push(Action::Activate(page));collapsed=false;}
+                    let heading=page_heading(page,operation,spectrum);
+                    if icon_button(ui,page.icon(),&heading).clicked(){actions.push(Action::Activate(page));collapsed=false;}
                 }
                 return;
             }
-            egui::Frame::group(ui.style()).inner_margin(6.).show(ui,|ui|{
+            crate::ui_style::workspace_frame(ctx).show(ui,|ui|{
                 ui.set_min_height(ui.available_height());
                 let size=CONTROL.max(ui.spacing().interact_size.y);let gap=ui.spacing().item_spacing.x;
                 let (row,_)=centered_heading(ui,t(if spectrum{"Spectrum PRO workspace"}else{"PRO workspace"}),2.*(size+gap),Sense::hover());
                 let mut actions_ui=ui.new_child(egui::UiBuilder::new().id_salt("workspace-actions").max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
-                if icon_button(&mut actions_ui,Icon::Fold,t("Collapse work area to rail")).clicked(){collapsed=true;}
+                if icon_button(&mut actions_ui,Icon::RailCollapse,t("Collapse work area to rail")).clicked(){collapsed=true;}
                 information(&mut actions_ui,"workspace-help",|ui|{ui.label(t("Drag a panel title to float it. Release near another panel to dock or group it."));if ui.button(t("Reset workspace layout")).clicked(){reset=true;ui.close();}});
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt("pro-pane-stack").auto_shrink([false,false]).show(ui,|ui|{
                     for page in self.order.clone() {
                         let state=self.panels.entry(page).or_default();if !state.open || state.floating.is_some(){continue;}
                         let folded=state.folded;let height=state.height;let mut next_height=height;
-                        let frame=ui.push_id(page,|ui|egui::Frame::group(ui.style()).inner_margin(6.).show(ui,|ui|{
+                        let heading=page_heading(page,operation,spectrum);
+                        let frame=ui.push_id(page,|ui|crate::ui_style::card_frame(ctx).show(ui,|ui|{
                             ui.set_width(ui.available_width());
                             let size=CONTROL.max(ui.spacing().interact_size.y);let gap=ui.spacing().item_spacing.x;
                             let side_inset=if page==Page::Tool{size+gap}else{2.*(size+gap)};
-                            let (row,response)=centered_heading(ui,t(page.title()),side_inset,Sense::click_and_drag());
+                            let (row,response)=centered_heading(ui,&heading,side_inset,Sense::click_and_drag());
                             if response.on_hover_text(t("Drag to float panel")).dragged(){actions.push(Action::Float(page,ctx.pointer_interact_pos().map(|p|p-egui::vec2(40.,12.)),true));}
                             let mut leading_ui=ui.new_child(egui::UiBuilder::new().id_salt("panel-fold").max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
                             if icon_button(&mut leading_ui,if folded{Icon::Expand}else{Icon::Fold},t("Collapse / expand panel")).clicked(){actions.push(Action::Fold(page));}
@@ -269,7 +257,7 @@ impl Dock {
             let id=egui::Id::new(("pro-floating-group",spectrum,group.id));
             if group.fresh{let mut state=egui::collapsing_header::CollapsingState::load_with_default_open(ctx,id.with("collapsing"),!group.folded);state.set_open(!group.folded);state.store(ctx);}
             let screen=ctx.screen_rect().shrink(8.);let maximum=(screen.size()-egui::vec2(16.,40.)).max(egui::vec2(1.,1.));group.size=group.size.min(maximum);
-            let caption=crate::ui_style::window_caption(ctx,&format!("PRO · {}",t(group.active.title())));
+            let caption=crate::ui_style::window_caption(ctx,&format!("PRO · {}",page_heading(group.active,operation,spectrum)));
             let padded=|size|crate::ui_style::padded_window_size(ctx,size);
             let mut window=egui::Window::new(egui::WidgetText::Galley(caption.clone())).id(id).open(&mut open).resizable(true).collapsible(true).constrain_to(screen)
                 .frame(crate::ui_style::compact_window_frame(ctx)).min_size(padded(maximum.min(egui::vec2(220.,64.)))).max_size(padded(maximum)).default_open(!group.folded).default_size(padded(group.size));

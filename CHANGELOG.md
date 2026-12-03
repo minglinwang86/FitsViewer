@@ -1,6 +1,33 @@
 # Changelog / 版本记录
 
-## 0.1.7 — In development / 开发中
+## 0.1.8 — Full / 全功能版
+
+- Preserve 64-bit FITS integer precision: `BITPIX=64` scaling, `BZERO` offsets and `BLANK` checks are applied in the integer domain before conversion to floating point, in both Rust and Python.
+- Detect the spectral axis kind and refuse frequency, velocity and other non-wavelength axes for EW/FWHM/line finding instead of silently treating them as wavelength; recover the spectral axis of 1D tile-compressed FITS and reject such files for 2D photometry.
+- Refit and re-check Gaia calibration after the final outlier rejection so WCS, RMS and `used_in_fit` describe the same stars; skip and count empty sub-blocks, and load `mask_path` independently of the science-image cache.
+- Keep MAST observation product lists free of footprint filtering; manual archive sky regions no longer depend on the current image WCS/area, and TAP queries honour `collection`.
+- Build Astropy WCS from the open `HDUList` (`fobj`) so external distortion lookup tables are retained.
+- Harden `fver` and the science bridge: immutable per-file grants, request-bound leases released on completion, consistent outer/inner lease labels, frozen terminal job states distinct from `worker_lost`, and a total timeout that also covers worker stdin/stdout.
+- Verify every HDU before reporting a permanent download as saved; enforce the 1 MiB FITS header limit while reading cards; bound local cross-match pairs before allocation.
+- Mark unsupported compressed HDUs as not viewable, validate integer `hdu`/`ehdu` and hard-linked identities, keep gzip text-spectrum suffixes, and propagate browser image-request aborts to blocking decode tasks.
+- SAMP remote Disconnect deregisters the bridge and ends the CLI, with TTL/budget cleanup of transfer files; manual star-selection waits keep their timeout/interrupt outcome.
+- Native windows use one 2.5 s forwarding deadline with atomic claiming to prevent double opening; mailboxes left by crashed processes are reclaimed. Windows file identity includes volume and file ID.
+- Separate an explicit `FITSVIEWER_PYTHON` override from the launcher default, emit ASCII JSON from Windows `-I` probes, check `jupyter-server-proxy>=4.4,<5` during Windows binding, skip `--desktop-default` without the desktop module, and restore Linux defaults only within `[Default Applications]`.
+- Add a shared vector icon set for Minimal and PRO, removing fallback-box glyphs; refine Dark/Light/Night semantic palettes (Night strictly red) and primary/secondary/danger/ghost button levels.
+- Spectrum PRO: one task navigation, a single action bar per page, automatic line candidates first, a 4-column fit-parameter grid with out-of-range highlighting, a shared unit/z/air–vacuum context bar, dynamic legends and the shared document tab row.
+- Path edits are buffered until applied and loading can be cancelled; single-key shortcuts ignore modifiers; the rotation overlay is fully avoided; aperture renaming keeps photometry and history; Reset/Import keeps the current mode after confirmation.
+- Six-group Settings with shortcut deletion, FITS header keyword filtering, an inline mini histogram in display parameters, monospace result cards with status badges, disabled-reason tooltips, and Measure/Coordinates WCS badge with J2000 copy.
+- The fixed 40 px bottom bar shows an error summary with details, copy and dismiss; **Exit all** asks for confirmation; remote viewing offers a retry after repeated failures; browser exports release their notices and Blob URLs.
+- Six UI languages are aligned at 1005 keys each; narrow 650 px windows keep task tools reachable in every language.
+
+中文：修正 64 位整数 FITS 精度，拦截非波长光谱轴，补全 1D 压缩光谱、Gaia 末轮重拟合与分块容错、
+MAST 产品列表与手动天区、WCS 畸变查找表；加固 `fver` 租约、科学桥超时与终态、永久下载校验、SAMP
+断开、原生窗口防双开及 Windows/Linux 环境与默认程序。界面统一矢量图标、三主题语义色与按钮层级，
+光谱 PRO 去重导航并前置自动找线，补齐拟合参数网格、设置分组、头关键字过滤、迷你直方图、底栏错误
+详情与取消加载；六种语言各 1005 键对齐。Rust 252、Python 159、Node 4 项自动测试通过；实机
+GUI 目视与各平台打包验收另行记录。
+
+## 0.1.7 — Full / 全功能版
 
 - Add Italian, Spanish, German and French through shared per-language dictionaries for native/WASM/browser UI; wrap long tool buttons without reducing their font size.
 - Add the generic Python manual-star-selection API with explicit image coordinates and completion/cancellation. See [integration guide](docs/MANUAL_STAR_SELECTION.md).

@@ -77,16 +77,24 @@ impl Coordinates {
             if let Some(pixel)=pixel{ui.label(format!("{}: x={:.3}  y={:.3}  ({})",t(if cursor.is_some(){"Cursor"}else{"Image center"}),pixel[0]+1.,pixel[1]+1.,t("one-based")));}
             if let Some(point)=pixel.and_then(|pixel|wcs.and_then(|value|crate::wcs_cache::point_at(value,pixel))){
                 if let (Some(x),Some(y))=(point["pixel"][0].as_f64(),point["pixel"][1].as_f64()){ui.weak(format!("J2000 @ x={:.3}, y={:.3}",x+1.,y+1.));}
-                if let Some(sexagesimal)=point["sexagesimal"].as_str(){ui.label(format!("FK5 J2000: {sexagesimal}"));if ui.button(t("Copy J2000")).clicked(){ctx.copy_text(sexagesimal.into());}}
-                if let (Some(ra),Some(dec))=(point["ra_deg"].as_f64(),point["dec_deg"].as_f64()){ui.label(format!("RA={ra:.10}°  Dec={dec:.10}°"));if ui.button(t("Copy decimal degrees")).clicked(){ctx.copy_text(format!("{ra:.10} {dec:.10}"));}}
+                if let Some(sexagesimal)=point["sexagesimal"].as_str(){ui.label(egui::RichText::new(format!("FK5 J2000: {sexagesimal}")).monospace());if ui.button(t("Copy J2000")).clicked(){ctx.copy_text(sexagesimal.into());}}
+                if let (Some(ra),Some(dec))=(point["ra_deg"].as_f64(),point["dec_deg"].as_f64()){ui.label(egui::RichText::new(format!("RA={ra:.10}°  Dec={dec:.10}°")).monospace());if ui.button(t("Copy decimal degrees")).clicked(){ctx.copy_text(format!("{ra:.10} {dec:.10}"));}}
             }else{ui.weak(t("Move over the image, or use the image center. No usable WCS is available yet."));}
             if self.solution.is_some(){if ui.checkbox(&mut self.use_solution,t("Use Gaia WCS for coordinates and overlays")).changed(){self.changed=true;}ui.weak(t("The Gaia WCS is saved in this view/session; exact cursor samples are cached in memory."));}
             ui.separator();ui.horizontal_wrapped(|ui|{ui.strong(t("Gaia coordinate recognition / calibration"));crate::controls::information(ui,"gaia-help",|ui|{
                 ui.label(t("Uses the selected Python environment. Only the search field is sent to Gaia; images stay local."));
                 ui.label(t("Leave blank to use the FITS WCS or RA/DEC and PIXSCALE metadata. No all-sky blind index is bundled."));
             });});
-            let eligible=available && image.is_some_and(|i|i.spectrum.is_none());
-            if ui.add_enabled(eligible && !self.busy,egui::Button::new(t("Recognize / calibrate with Gaia"))).clicked(){
+            // The disabled reason is shown on hover; rejection diagnostics below stay unchanged.
+            // 禁用时悬停显示原因；下方 Gaia 拒绝诊断信息保持完整。
+            let gate=match image{
+                None=>Err(t("Open an image first")),
+                Some(image) if image.spectrum.is_some()=>Err(t("Gaia calibration needs a two-dimensional stellar image")),
+                Some(_) if self.busy=>Err(t("Gaia calibration is already running")),
+                Some(_) if !available=>Err(t("Science service unavailable: select a Python environment")),
+                Some(_)=>Ok(()),
+            };
+            if crate::ui_style::gated_button(ui,t("Recognize / calibrate with Gaia"),gate,true,Some(crate::icons::Icon::Play)).clicked(){
                 let mut params=json!({"rotation_deg":self.rotation,"max_residual_arcsec":self.tolerance});
                 let mut valid=true;for (key,text) in [("ra_deg",&self.ra),("dec_deg",&self.dec),("scale_arcsec",&self.scale)]{if !text.trim().is_empty(){match text.trim().parse::<f64>(){Ok(value) if value.is_finite()=>params[key]=json!(value),_=>{self.message="Approximate coordinates and scale must be finite numbers".into();valid=false;}}}}
                 if !self.catalogue.trim().is_empty(){params["catalogue"]=json!(self.catalogue.trim());}

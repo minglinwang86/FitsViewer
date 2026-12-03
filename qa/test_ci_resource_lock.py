@@ -20,7 +20,7 @@ class ResourceIdentity(unittest.TestCase):
         self.path = Path(self.temporary.name) / "lock.json"
         self.revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         self.value = {"schema": 2, "origin": "github-actions-same-run", "repository": "minglinwang86/FitsViewer",
-                      "source_commit": self.revision, "run_id": "12345", "run_attempt": "2", "version": "0.1.7",
+                      "source_commit": self.revision, "run_id": "12345", "run_attempt": "2", "version": "0.1.8",
                       "wheel_asset": "resources.whl", "wheel_bytes": 4,
                       "wheel_sha256": hashlib.sha256(b"test").hexdigest(), "wasm_sha256": "0" * 64}
         self.environment = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": self.value["repository"],

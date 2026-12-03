@@ -1,6 +1,6 @@
 //! Basic display overlays; shared by Mini and PRO without creating a PRO owner.
 //! 基础显示叠加独立于科研工作区，不为极简模式初始化 PRO。
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke};
+use eframe::egui::{self, Pos2, Rect, Stroke};
 use serde_json::Value;
 use crate::{controls::Preferences,image_transform::ImageTransform,i18n::t};
 
@@ -44,7 +44,7 @@ pub fn scale_controls(ui:&mut egui::Ui,prefs:&mut Preferences,wcs:Option<&Value>
     });
 }
 pub fn paint(painter:&egui::Painter,viewport:Rect,transform:ImageTransform,prefs:&Preferences,wcs:Option<&Value>){
-    let color=Color32::YELLOW;
+    let color=crate::ui_style::colors(painter.ctx()).overlay_accent;
     if prefs.scale_bar{
         let length=(prefs.scale_pixels as f32*transform.zoom).min((viewport.width()-44.).max(0.));
         let pixels=f64::from(length/transform.zoom);
@@ -75,18 +75,25 @@ pub fn paint(painter:&egui::Painter,viewport:Rect,transform:ImageTransform,prefs
         assert!(horizontal_angular_scale(None,37.).is_none());
     }
 }
-pub fn rotation_controls(ui:&mut egui::Ui,viewport:Rect,angle:&mut f32)->bool{
+pub fn rotation_controls(ui:&mut egui::Ui,viewport:Rect,angle:&mut f32)->(bool,Rect){
     let before=*angle;
-    let rect=Rect::from_min_size(egui::pos2((viewport.right()-262.).max(viewport.left()),viewport.bottom()-34.),egui::vec2(254.,28.));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),|ui|{
-        egui::Frame::new().fill(ui.visuals().window_fill()).corner_radius(4.).inner_margin(3.).show(ui,|ui|{
-            if ui.button("↶ 90°").on_hover_text(t("Rotate left 90°")).clicked(){*angle-=90.;}
-            if ui.button("↷ 90°").on_hover_text(t("Rotate right 90°")).clicked(){*angle+=90.;}
-            chevron_menu(ui,&format!("{:.0}°",*angle),|ui|{
-                ui.label(t("Display rotation"));ui.add(egui::Slider::new(angle,-180. ..=180.).suffix("°"));
+    let bar_h=ui.spacing().interact_size.y.max(24.)+6.;
+    let max_rect=Rect::from_min_max(egui::pos2(viewport.left()+8.,(viewport.bottom()-bar_h-6.).max(viewport.top())),egui::pos2(viewport.right()-8.,viewport.bottom()-6.));
+    let response=ui.scope_builder(egui::UiBuilder::new().max_rect(max_rect).layout(egui::Layout::right_to_left(egui::Align::Center)),|ui|{
+        let colors=crate::ui_style::colors(ui.ctx());
+        egui::Frame::new().fill(colors.surface_raised).stroke(Stroke::new(1.,colors.border_subtle)).corner_radius(4.).inner_margin(3.).show(ui,|ui|{
+            ui.horizontal(|ui|{
+                ui.spacing_mut().item_spacing.x=4.;
+                let size=ui.spacing().interact_size.y.max(22.);
+                if crate::icons::icon_button_sized(ui,crate::icons::Icon::RotateLeft,t("Rotate left 90°"),size).clicked(){*angle-=90.;}
+                if crate::icons::icon_button_sized(ui,crate::icons::Icon::RotateRight,t("Rotate right 90°"),size).clicked(){*angle+=90.;}
+                chevron_menu(ui,&format!("{:.0}°",*angle),|ui|{
+                    ui.label(t("Display rotation"));ui.add(egui::Slider::new(angle,-180. ..=180.).suffix("°"));
+                });
+                if ui.button(t("Reset")).on_hover_text(t("Reset rotation")).clicked(){*angle=0.;}
             });
-            if ui.button(t("Reset")).on_hover_text(t("Reset rotation")).clicked(){*angle=0.;}
-        });
+        }).response.rect
     });
-    *angle=(*angle+180.).rem_euclid(360.)-180.;before!=*angle
+    *angle=(*angle+180.).rem_euclid(360.)-180.;
+    (before!=*angle,response.inner)
 }

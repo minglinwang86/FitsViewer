@@ -1,4 +1,4 @@
-name: Full 0.1.7 platform candidates
+name: Full platform candidates
 
 on:
   push:
@@ -29,6 +29,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       ui_only: ${{ steps.mode.outputs.ui_only }}
+      version: ${{ steps.mode.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,13 +44,16 @@ jobs:
           UI_ONLY_REQUESTED: ${{ inputs.ui_only == true || (github.event_name == 'push' && github.ref == 'refs/heads/codex/v0.1.7-release') }}
         run: |
           python - <<'PY'
-          import os
+          import os, tomllib
           from pathlib import Path
           record = Path('qa/ui-only-017.json').is_file()
           requested = os.environ['UI_ONLY_REQUESTED'] == 'true'
           if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' and requested and not record:
               raise SystemExit('Explicit UI-only dispatch requires qa/ui-only-017.json')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              with open('Cargo.toml', 'rb') as manifest:
+                  version = tomllib.load(manifest)['workspace']['package']['version']
+              output.write(f'version={version}\n')
               output.write('ui_only=' + str(requested and record).lower() + '\n')
           PY
       - name: Verify UI-only scope, targeted proof and original artifact metadata
@@ -113,6 +117,7 @@ jobs:
     timeout-minutes: 70
     env:
       FITSVIEWER_UI_ONLY: ${{ needs.shared.outputs.ui_only }}
+      FITSVIEWER_VERSION: ${{ needs.shared.outputs.version }}
       CARGO_TARGET_DIR: target/windows-full
       CARGO_ENCODED_RUSTFLAGS: ''
     steps:
@@ -174,7 +179,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/build_wheel.py --assets-dir build/ci-windows --windows
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python scripts/build_windows_installer.py --wheel dist/full/fitsviewer-0.1.7-py3-none-win_amd64.whl --payload "$env:RUNNER_TEMP/windows-payload" --out dist/windows --iscc 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe'
+          python scripts/build_windows_installer.py --wheel "dist/full/fitsviewer-${env:FITSVIEWER_VERSION}-py3-none-win_amd64.whl" --payload "$env:RUNNER_TEMP/windows-payload" --out dist/windows --iscc 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Prepare isolated platform validation and CI-only OpenGL
         if: env.FITSVIEWER_UI_ONLY != 'true'
@@ -196,20 +201,20 @@ jobs:
         shell: pwsh
         run: |
           $env:FITSVIEWER_CI_MESA_DIR = "$env:RUNNER_TEMP/mesa/x64"
-          & "$env:RUNNER_TEMP/validation-venv/Scripts/python.exe" scripts/verify_windows.py --wheel dist/full/fitsviewer-0.1.7-py3-none-win_amd64.whl --python "$env:RUNNER_TEMP/validation-venv/Scripts/python.exe" --scratch "$env:RUNNER_TEMP/windows-runtime-test"
+          & "$env:RUNNER_TEMP/validation-venv/Scripts/python.exe" scripts/verify_windows.py --wheel "dist/full/fitsviewer-${env:FITSVIEWER_VERSION}-py3-none-win_amd64.whl" --python "$env:RUNNER_TEMP/validation-venv/Scripts/python.exe" --scratch "$env:RUNNER_TEMP/windows-runtime-test"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/reuse_platform_checks.py windows_setup_options
           $reuse = $LASTEXITCODE
           $extra = @()
           if ($reuse -eq 0) { $extra = @('--payload-only') }
           elseif ($reuse -ne 1) { exit $reuse }
-          python scripts/verify_windows_setup.py --setup dist/windows/FitsViewer-0.1.7-windows-x86_64-setup.exe --python "$env:RUNNER_TEMP/validation-venv/Scripts/python.exe" --scratch "$env:RUNNER_TEMP/windows-setup-test" --payload "$env:RUNNER_TEMP/windows-payload" @extra
+          python scripts/verify_windows_setup.py --setup "dist/windows/FitsViewer-${env:FITSVIEWER_VERSION}-windows-x86_64-setup.exe" --python "$env:RUNNER_TEMP/validation-venv/Scripts/python.exe" --scratch "$env:RUNNER_TEMP/windows-setup-test" --payload "$env:RUNNER_TEMP/windows-payload" @extra
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check current Full package identity only; reuse original runtime acceptance
         if: env.FITSVIEWER_UI_ONLY == 'true'
         shell: pwsh
         run: |
-          python scripts/ui_only_release.py --record qa/ui-only-017.json --platform windows-x86_64 --assets-lock "$env:RUNNER_TEMP/ci-resources/assets-lock.json" --wheel dist/full/fitsviewer-0.1.7-py3-none-win_amd64.whl --windows-dir dist/windows --output reports/ui-package.json
+          python scripts/ui_only_release.py --record qa/ui-only-017.json --platform windows-x86_64 --assets-lock "$env:RUNNER_TEMP/ci-resources/assets-lock.json" --wheel "dist/full/fitsviewer-${env:FITSVIEWER_VERSION}-py3-none-win_amd64.whl" --windows-dir dist/windows --output reports/ui-package.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v5
         with:
@@ -325,6 +330,7 @@ jobs:
     timeout-minutes: 55
     env:
       FITSVIEWER_UI_ONLY: ${{ needs.shared.outputs.ui_only }}
+      FITSVIEWER_VERSION: ${{ needs.shared.outputs.version }}
       CARGO_TARGET_DIR: target/linux-full
       FITSVIEWER_WHEEL_PLATFORM: manylinux_2_28_x86_64
     steps:
@@ -361,9 +367,9 @@ jobs:
           python scripts/stage_ci_platform.py --native target/linux-full/x86_64-unknown-linux-gnu/release/fitsviewer --wheel "$(find "$RUNNER_TEMP/ci-resources" -maxdepth 1 -name '*.whl' -print -quit)" --assets-lock "$RUNNER_TEMP/ci-resources/assets-lock.json" --output build/ci-linux
           python scripts/build_wheel.py --assets-dir build/ci-linux --repair
           if [ "$FITSVIEWER_UI_ONLY" = true ]; then
-            python scripts/ui_only_release.py --record qa/ui-only-017.json --platform linux-x86_64 --assets-lock "$RUNNER_TEMP/ci-resources/assets-lock.json" --wheel dist/full/fitsviewer-0.1.7-py3-none-manylinux_2_28_x86_64.whl --output reports/ui-package.json
+            python scripts/ui_only_release.py --record qa/ui-only-017.json --platform linux-x86_64 --assets-lock "$RUNNER_TEMP/ci-resources/assets-lock.json" --wheel "dist/full/fitsviewer-${FITSVIEWER_VERSION}-py3-none-manylinux_2_28_x86_64.whl" --output reports/ui-package.json
           else
-          python scripts/verify_ci_linux_package.py --wheel dist/full/fitsviewer-0.1.7-py3-none-manylinux_2_28_x86_64.whl --assets-lock "$RUNNER_TEMP/ci-resources/assets-lock.json" --output reports/linux-package.json
+          python scripts/verify_ci_linux_package.py --wheel "dist/full/fitsviewer-${FITSVIEWER_VERSION}-py3-none-manylinux_2_28_x86_64.whl" --assets-lock "$RUNNER_TEMP/ci-resources/assets-lock.json" --output reports/linux-package.json
           fi
       - uses: actions/upload-artifact@v5
         with:

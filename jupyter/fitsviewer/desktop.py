@@ -11,6 +11,18 @@ IDENTIFIER = "fitsviewer.desktop"
 MIMES = ["image/fits", "application/fits", "application/x-fits-gzip"]
 
 def _windows(action):
+    from .build_info import build_info
+    if not build_info().get("desktop"):
+        return {
+            "available": False,
+            "reason": "This FitsViewer build does not include the desktop module",
+            "registered": False,
+            "default": False,
+            "defaults": dict.fromkeys((".fits", ".fit", ".fts", ".fz")),
+            "default_requested": False,
+            "needs_windows_confirmation": False,
+            "progid": "FitsViewer.FITS",
+        }
     from .runtime import resources
     _, binary, _ = resources()
     result=subprocess.run([str(binary),'--desktop-default',action],check=True,capture_output=True,
@@ -36,6 +48,7 @@ def _default(mime):
 
 
 def details():
+    """Report registration and default status for the current host build."""
     if os.name=='nt': return _windows('status')
     if sys.platform=='darwin':
         from . import desktop_macos
@@ -53,6 +66,40 @@ def _refresh(paths):
         subprocess.run(["update-desktop-database", str(paths["desktop"].parent)], check=True, capture_output=True)
 
 
+def _restore_mimeapps(path, restore):
+    if not path.is_file():
+        return
+    with path.open(encoding="utf-8", newline="") as stream:
+        original = stream.readlines()
+    lines = []
+    section = None
+    for line in original:
+        heading = line.strip().lstrip("\ufeff")
+        if heading.startswith("[") and heading.endswith("]"):
+            section = heading
+        if section == "[Default Applications]":
+            content = line.rstrip("\r\n")
+            key, separator, value = content.partition("=")
+            mime = key.strip()
+            if separator and mime in MIMES:
+                choices = [item for item in value.split(";") if item.strip()]
+                fitsviewer_index = next((i for i, item in enumerate(choices) if item.strip() == IDENTIFIER), None)
+                if fitsviewer_index is not None:
+                    choices = [item for item in choices if item.strip() != IDENTIFIER]
+                    previous = restore.pop(mime, None)
+                    if previous:
+                        previous_index = next((i for i, item in enumerate(choices) if item.strip() == previous), None)
+                        if previous_index is None:
+                            choices.insert(fitsviewer_index, previous)
+                        elif previous_index > fitsviewer_index:
+                            choices.insert(fitsviewer_index, choices.pop(previous_index))
+                    line = key + "=" + ";".join(choices) + ";" + line[len(content):] if choices else ""
+        lines.append(line)
+    if lines != original:
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            stream.writelines(lines)
+
+
 def disable_default():
     """Restore recorded defaults; keep an installed Open With entry.
 
@@ -64,22 +111,11 @@ def disable_default():
         return desktop_macos.disable_default()
     paths = _paths()
     previous = json.loads(paths["state"].read_text()).get("previous", {}) if paths["state"].exists() else {}
-    for mime, value in previous.items():
-        if value and value != IDENTIFIER and _default(mime) == IDENTIFIER:
-            subprocess.run(["xdg-mime", "default", value, mime], check=True)
+    restore = {mime: previous[mime] for mime in MIMES
+               if previous.get(mime) not in (None, "", IDENTIFIER) and _default(mime) == IDENTIFIER}
     config = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-    for path in [config / "mimeapps.list", paths["desktop"].parent / "mimeapps.list"]:
-        if not path.is_file(): continue
-        lines = []
-        changed = False
-        for line in path.read_text().splitlines(keepends=True):
-            key, separator, value = line.partition("=")
-            if separator and key.strip() in MIMES and IDENTIFIER in value.split(";"):
-                choices = [item for item in value.strip().split(";") if item and item != IDENTIFIER]
-                line = key + "=" + ";".join(choices) + ";\n" if choices else ""
-                changed = True
-            lines.append(line)
-        if changed: path.write_text("".join(lines))
+    for directory in (config, paths["desktop"].parent):
+        _restore_mimeapps(directory / "mimeapps.list", restore)
     return details()
 
 
@@ -127,7 +163,6 @@ def install(default=True):
     _refresh(paths)
     if default:
         for mime in MIMES: subprocess.run(["xdg-mime", "default", IDENTIFIER, mime], check=True)
-    else: disable_default()
     return details()
 
 

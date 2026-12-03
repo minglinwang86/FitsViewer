@@ -38,4 +38,162 @@ class RuntimeEntrypoints(unittest.TestCase):
         with patch.object(self.scientific,'binary_json',return_value={'dataset':{'hdu':0}}),self.assertRaisesRegex(ValueError,'zoom'):
             self.scientific.validate_session(value)
 
+    def test_launcher_sets_default_python_without_overriding_saved_selection(self):
+        runtime=importlib.import_module(self.name+'.runtime')
+        for inherited in ({}, {'FITSVIEWER_PYTHON': ''}):
+            with self.subTest(inherited=inherited), patch.dict(runtime.os.environ,inherited,clear=True), \
+                    patch.object(runtime,'resources',return_value=(ROOT,None,None)), \
+                    patch.object(runtime,'runtime_dir',return_value=ROOT/'unused'):
+                environment=runtime.process_environment()
+                self.assertEqual(environment['FITSVIEWER_DEFAULT_PYTHON'],sys.executable)
+                self.assertNotIn('FITSVIEWER_PYTHON',environment)
+
+    def test_launcher_preserves_explicit_python_override(self):
+        runtime=importlib.import_module(self.name+'.runtime')
+        selected=str(ROOT/'custom'/'python')
+        with patch.dict(runtime.os.environ,{'FITSVIEWER_PYTHON':selected},clear=True), \
+                patch.object(runtime,'resources',return_value=(ROOT,None,None)), \
+                patch.object(runtime,'runtime_dir',return_value=ROOT/'unused'):
+            environment=runtime.process_environment()
+        self.assertEqual(environment['FITSVIEWER_PYTHON'],selected)
+        self.assertNotIn('FITSVIEWER_DEFAULT_PYTHON',environment)
+
+    def test_remote_disconnect_exits_after_closing_hub_and_removing_transfers(self):
+        import io
+        import json
+        from types import SimpleNamespace
+
+        bridge=importlib.import_module(self.name+'.samp_bridge')
+        for stop_operation in ('bridge_heartbeat','bridge_poll'):
+            with self.subTest(operation=stop_operation):
+                trace=[]
+                served=[]
+                owners=set()
+                heartbeat_count=0
+                poll_count=0
+
+                def close():
+                    trace.append('close')
+                    self.assertTrue(served[0].is_file())
+
+                def worker(directory):
+                    return SimpleNamespace(samp_files={},close=close)
+
+                def samp(_, params):
+                    trace.append(params['action'])
+                    if params['action']=='connect':
+                        return {'client_id':'local-client'}
+                    if params['action']=='events':
+                        return {'latest':0,'events':[]}
+
+                def file_url(instance,path):
+                    served.append(path)
+                    instance.samp_files['transfer']=path
+                    return 'http://127.0.0.1/transfer'
+
+                def open_url(request, timeout):
+                    nonlocal heartbeat_count,poll_count
+                    if '/api/file?' in request.full_url:
+                        return io.BytesIO(b'fits payload')
+                    payload=json.loads(request.data)
+                    operation=payload['operation']
+                    params=payload['params']
+                    trace.append(operation)
+                    owners.add(params['_viewer_session'])
+                    result={}
+                    if operation=='bridge_heartbeat':
+                        heartbeat_count+=1
+                        if heartbeat_count==2 and operation==stop_operation:
+                            result={'command':'disconnect','connected':False}
+                    elif operation=='bridge_poll':
+                        poll_count+=1
+                        if poll_count==1:
+                            self.assertEqual(params['after'],0)
+                            result={'latest':1,'events':[{'mtype':'image.load.fits','path':'sample.fits'}]}
+                        else:
+                            self.assertEqual(operation,stop_operation)
+                            result={'command':'disconnect','connected':False}
+                    elif operation=='bridge_stop':
+                        self.assertFalse(served[0].exists())
+                    return io.BytesIO(json.dumps(result).encode())
+
+                modules={'fitsviewer_science':SimpleNamespace(Worker=worker),
+                         'fitsviewer_samp':SimpleNamespace(request=samp,file_url=file_url)}
+                with patch.dict(sys.modules,modules), patch.object(sys,'path',sys.path.copy()), \
+                        patch.object(bridge,'resources',return_value=(ROOT,None,ROOT/'web')), \
+                        patch.object(bridge.urllib.request,'urlopen',side_effect=open_url), \
+                        patch.object(bridge.time,'sleep') as sleep, patch('sys.stdout',new_callable=io.StringIO):
+                    def wait_once(_):
+                        self.assertEqual(heartbeat_count,1)
+                    sleep.side_effect=wait_once
+                    self.assertEqual(bridge.command(['samp-bridge','--url','http://localhost/fitsviewer/']),0)
+                sleep.assert_called_once()
+                self.assertEqual(heartbeat_count,2)
+                self.assertEqual(trace[-4:], [stop_operation,'close','bridge_stop','release_view'])
+                self.assertEqual(len(owners),1)
+                self.assertFalse(served[0].parent.exists())
+
+    def test_transfer_cache_evicts_expired_and_over_budget_files(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        bridge=importlib.import_module(self.name+'.samp_bridge')
+        for limit in ('ttl','count','bytes'):
+            with self.subTest(limit=limit), TemporaryDirectory() as directory, \
+                    patch.object(bridge.time,'monotonic',return_value=10) as clock, \
+                    patch.object(bridge,'TRANSFER_MAX_FILES',1 if limit=='count' else 32), \
+                    patch.object(bridge,'TRANSFER_MAX_BYTES',6 if limit=='bytes' else 100):
+                worker=SimpleNamespace(samp_files={})
+                cache=bridge.TransferCache(worker)
+                old=Path(directory)/'old.fits'
+                new=Path(directory)/'new.fits'
+                old.write_bytes(b'old!')
+                worker.samp_files['old']=old
+                cache.remember(old,4,'http://127.0.0.1/old')
+                clock.return_value=11
+                if limit!='ttl':
+                    cache.prune(new_file=True,extra_bytes=4)
+                new.write_bytes(b'new!')
+                worker.samp_files['new']=new
+                cache.remember(new,4,'http://127.0.0.1/new')
+                if limit=='ttl':
+                    clock.return_value=10+bridge.TRANSFER_TTL
+                cache.prune()
+                self.assertFalse(old.exists())
+                self.assertTrue(new.exists())
+                self.assertEqual(worker.samp_files,{'new':new})
+                self.assertEqual(cache.total_bytes,4)
+                cache.prune(closing=True)
+                self.assertFalse(new.exists())
+                self.assertEqual(worker.samp_files,{})
+                self.assertEqual(cache.total_bytes,0)
+
+
+    def test_transfer_cache_retries_a_file_locked_during_shutdown(self):
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        bridge=importlib.import_module(self.name+'.samp_bridge')
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/'locked.fits'
+            path.write_bytes(b'fits')
+            worker=SimpleNamespace(samp_files={'locked':path})
+            cache=bridge.TransferCache(worker)
+            cache.remember(path,4,'http://127.0.0.1/locked')
+            unlink=type(path).unlink
+
+            def unlock_on_retry(target, *, missing_ok):
+                self.assertEqual(worker.samp_files,{})
+                if not sleep.called:
+                    raise PermissionError('open HTTP reader')
+                unlink(target,missing_ok=missing_ok)
+
+            with patch.object(bridge.time,'sleep') as sleep, \
+                    patch.object(type(path),'unlink',autospec=True,side_effect=unlock_on_retry):
+                cache.close()
+            sleep.assert_called_once()
+            self.assertFalse(path.exists())
+            self.assertEqual(cache.total_bytes,0)
+
+
 if __name__=='__main__':unittest.main(verbosity=2)

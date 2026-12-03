@@ -94,16 +94,13 @@ print(json.dumps({'python':sys.executable,'prefix':sys.prefix,'python_version':l
                                              env=_target_environment(python)))
 
 
-def installation_details():
-    """Read target ports and effective extension configuration without starting Jupyter.
-
-    只读检查目标环境的端口及扩展配置，不启动或重启 Jupyter。
-    """
+def jupyter_binding():
+    """Check effective configuration and importable server extensions."""
     from jupyter_core.paths import jupyter_config_path, jupyter_path
     from jupyter_server.extension.config import ExtensionConfigManager
     from jupyter_server.serverapp import ServerApp
     from jupyterlab.commands import get_app_dir, get_page_config
-    from .management import snapshot
+    from .server import require_proxy, validate_server_extension
 
     extensions = ExtensionConfigManager(read_config_path=jupyter_config_path()).get_jpserver_extensions()
     app = ServerApp()
@@ -113,6 +110,11 @@ def installation_details():
     reasons = []
     for name in ["fitsviewer", "jupyter_server_proxy"]:
         if not extensions.get(name): reasons.append(name + " server extension is not enabled")
+    for validate in [require_proxy, lambda: validate_server_extension("fitsviewer")]:
+        try:
+            validate()
+        except RuntimeError as error:
+            reasons.append(str(error))
     if not any(item["name"] == "fitsviewer" for item in page.get("federated_extensions", [])):
         reasons.append("FitsViewer JupyterLab extension is missing")
     for pattern in page.get("disabledExtensions", []):
@@ -121,8 +123,14 @@ def installation_details():
         if disabled:
             reasons.append("FitsViewer JupyterLab extension is disabled")
             break
+    return {"enabled": not reasons, "reasons": reasons}
+
+
+def installation_details():
+    """Read target ports, extension configuration and build-aware desktop status."""
+    from .management import snapshot
     from .desktop import details
-    return {"state": snapshot(), "binding": {"enabled": not reasons, "reasons": reasons}, "desktop": details()}
+    return {"state": snapshot(), "binding": jupyter_binding(), "desktop": details()}
 
 
 def _print_success(installed, details):
@@ -275,6 +283,11 @@ def install(arguments):
             requirements.append("jupyterlab==" + info["jupyterlab"])
         subprocess.run([*command, *requirements], check=True, env=_target_environment(python))
     installed = _inspect(python)
+    code = "import json; from fitsviewer.install import jupyter_binding; print(json.dumps(jupyter_binding()))"
+    binding = json.loads(subprocess.check_output([str(python), "-c", code], text=True,
+                                                env=_target_environment(python)))
+    if not binding["enabled"]:
+        raise ValueError("JupyterLab binding is unavailable. " + " ".join(binding["reasons"]))
     if args.default_viewer is not None:
         code = "from fitsviewer.settings import save_settings; save_settings({'default_viewer': " + str(args.default_viewer == "yes") + "})"
         subprocess.run([str(python), "-c", code], env=_target_environment(python), check=True)

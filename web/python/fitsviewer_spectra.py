@@ -3,6 +3,7 @@
 仅按请求导入 Specutils/Astropy；返回候选极值，不作化学鉴定或盲红移求解。
 """
 import math
+import re
 from fitsviewer_science import require, clean
 
 
@@ -14,6 +15,24 @@ def unit_factor(unit):
     raise ValueError('Choose Angstrom, nm or um explicitly; sample indices cannot be matched')
 
 
+def require_wavelength_axis(meta):
+    """Use the core's axis kind, with compatibility for legacy packets."""
+    kind=str(meta.get('axis_kind') or '').strip().lower()
+    if kind=='wavelength':
+        return
+    error='A wavelength axis with an explicit supported unit is required; sample indices or non-wavelength axes are unsupported'
+    if kind:
+        raise ValueError(error)
+    label=str(meta.get('x_label') or '').strip().lower()
+    ctype=re.split(r'[-\s(/]',label,maxsplit=1)[0]
+    unit=re.sub(r'[\s*^]', '', str(meta.get('x_unit') or '').lower())
+    if (ctype in ('freq','vrad','vopt','velo','zopt','beta','ener','wavn')
+        or any(name in label for name in ('sample','pixel','index','frequency','velocity','energy','wavenumber'))
+        or unit.endswith('hz') or unit in ('pixel','pix','index','s','sec','j','erg')
+        or re.fullmatch(r'(?:[kmg]?ev|(?:km|cm|m)(?:/s|s-1)|(?:1/(?:cm|m)|(?:cm|m)-1))',unit)):
+        raise ValueError(error)
+
+
 def detect(worker,params):
     """Read the same core packet and selected columns used by the visible plot."""
     factor=unit_factor(params.get('unit',''))
@@ -22,6 +41,10 @@ def detect(worker,params):
     if not math.isfinite(sigma) or not 1<=sigma<=30:raise ValueError('Noise factor must be between 1 and 30')
     if not 5<=window<=1001:raise ValueError('Continuum window must be 5 to 1001 samples')
     if method not in ('derivative','threshold'):raise ValueError('Choose derivative or threshold finding')
+    worker.check_cancelled()
+    dataset=worker.dataset(params);meta=dataset['meta'].get('spectrum')
+    if meta is None or 'x' not in dataset:raise ValueError('Open a one-dimensional spectrum first')
+    require_wavelength_axis(meta)
     require('numpy','astropy','scipy','specutils')
     import numpy as np
     import astropy.units as u
@@ -36,11 +59,6 @@ def detect(worker,params):
     except ImportError as error:
         raise ModuleNotFoundError("Selected environment needs Specutils >=2,<3 with Spectrum and line finders. Install in that environment: python -m pip install 'specutils>=2,<3'") from error
     worker.check_cancelled()
-    dataset=worker.dataset(params);meta=dataset['meta'].get('spectrum')
-    if meta is None or 'x' not in dataset:raise ValueError('Open a one-dimensional spectrum first')
-    label=meta.get('x_label','').strip().lower();source_unit=meta.get('x_unit','').strip().lower()
-    if any(name in label for name in ('sample','pixel','index','frequency','velocity','energy')) or source_unit.endswith('hz') or source_unit in ('pixel','pix','index','s','sec','km/s','m/s','ev','kev'):
-        raise ValueError('Sample indices or non-wavelength axes cannot be matched')
     x=np.asarray(dataset['x'],dtype=float)*factor;y=np.asarray(dataset['values'],dtype=float)
     if x.ndim!=1 or y.ndim!=1 or len(x)!=len(y) or not 16<=len(x)<=1000000:raise ValueError('Expected 16 to 1000000 paired spectral samples')
     error=dataset.get('error')

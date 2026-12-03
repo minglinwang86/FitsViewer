@@ -177,11 +177,16 @@ impl Workspace {
             for (index,slot) in self.slots.iter().enumerate().filter(|(i,s)|Some(*i)!=self.selected && s.image.as_ref().is_some_and(|image|image.spectrum.is_none())){ui.selectable_value(&mut self.flux_target,Some(index),slot.path.rsplit(['/', '\\']).next().unwrap_or(&slot.path));}
         });
         let ready=!busy && reference==old_reference && self.flux_target.is_some() && active.is_some() && (self.flux_mode!="pixel" || self.flux_aligned);
-        let target=if ui.add_enabled(ready,egui::Button::new(t("▶ Match image brightness"))).clicked(){self.flux_target}else{None};
+        let gate=if busy{Err(t("Wait for the running PRO task"))}
+            else if self.flux_target.is_none(){Err(t("Load a second image first"))}
+            else if self.flux_mode=="pixel" && !self.flux_aligned{Err(t("I confirm the pixel grids are already aligned"))}
+            else if !ready{Err(t("Open a reference image"))}
+            else{Ok(())};
+        let target=if crate::ui_style::gated_button(ui,t("Match image brightness"),gate,true,Some(crate::icons::Icon::Play)).clicked(){self.flux_target}else{None};
         ui.horizontal_wrapped(|ui|{ui.label(t("Matching coordinates"));egui::ComboBox::from_id_salt("layer-match-mode").selected_text(t(&self.flux_mode)).show_ui(ui,|ui|{for mode in ["wcs","pixel"]{ui.selectable_value(&mut self.flux_mode,mode.into(),t(mode));}});});
         if self.flux_mode=="pixel"{ui.checkbox(&mut self.flux_aligned,t("I confirm the pixel grids are already aligned"));}
         ui.weak(t("Relative native-count scaling from matched stars; no absolute zero point or exposure correction."));
-        if self.flux_allow_filter{ui.colored_label(egui::Color32::YELLOW,t("Different / unverified filters allowed: display approximation only."));}
+        if self.flux_allow_filter{ui.colored_label(ui.visuals().warn_fg_color,t("Different / unverified filters allowed: display approximation only."));}
         if let Some(slot)=self.flux_target.and_then(|index|self.slots.get(index)){if !slot.calibration.is_null(){ui.label(format!("{} · {} {} · {} {}",slot.calibration["status"].as_str().unwrap_or("unknown"),slot.calibration["used"],t("stars"),t("Relative scale"),slot.calibration["factor"]));}}
         if !self.message.is_empty(){ui.label(t(&self.message));}
         egui::CollapsingHeader::new(t("Advanced matching settings")).id_salt("layer-flux-options").show(ui,|ui|{
@@ -202,7 +207,7 @@ impl Workspace {
         for index in self.ordered_indices().into_iter().rev(){
             let slot=&self.slots[index];if slot.image.as_ref().is_some_and(|image|image.spectrum.is_some()!=spectrum){continue;}
             let active=Some(index)==self.selected;
-            ui.push_id(("layer",index),|ui|{egui::Frame::group(ui.style()).inner_margin(6.).show(ui,|ui|{
+            ui.push_id(("layer",index),|ui|{let card=crate::ui_style::card_frame(ui.ctx()).show(ui,|ui|{
                 ui.set_width(ui.available_width());crate::ribbon::align_controls(ui);
                 let filename=slot.path.rsplit(['/', '\\']).next().unwrap_or(&slot.path);let mut visible=if active{!slot.overlay.hidden}else{slot.overlay.enabled && !slot.overlay.hidden};
                 ui.horizontal(|ui|{
@@ -249,7 +254,13 @@ impl Workspace {
                         if ui.button(t("Copy result")).clicked(){ui.ctx().copy_text(serde_json::to_string_pretty(&slot.calibration).unwrap_or_default());}
                     });}
                 }
-            });});
+            });
+            if active {
+                let r=card.response.rect;
+                let stripe=egui::Rect::from_min_max(r.left_top()+egui::vec2(1.,4.),egui::pos2(r.left()+4.,r.bottom()-4.));
+                ui.painter().rect_filled(stripe,1.5,crate::ui_style::colors(ui.ctx()).accent_hover);
+            }
+            });
         }
         for (index,params) in changes{if let Err(error)=self.configure_layer(index,&params){self.message=error;}}
         for (index,up) in moves{self.reorder_layer(index,up);}for index in removals.into_iter().rev(){let _=self.remove_layer(index);}if selection.is_some(){self.pending_selection=selection;}match_target
@@ -306,8 +317,9 @@ impl Workspace {
                 let copy=ui.button(crate::i18n::t("Copy session JSON"));if copy.clicked(){action=Some(Action::CopySession);}
                 if show_views {for (index,slot) in self.slots.iter().enumerate(){
                     let label=slot.path.rsplit(['/', '\\']).next().unwrap_or(&slot.path);
-                    if ui.selectable_label(self.selected==Some(index),format!("{label} [{}]",slot.hdu.map(|h|h.to_string()).unwrap_or_else(||"auto".into()))).clicked(){action=Some(Action::Select(index));}
-                    if ui.button("×").on_hover_text(format!("{}: {}",crate::i18n::t("Remove view"),slot.path)).clicked(){close=Some(index);}
+                    if ui.selectable_label(self.selected==Some(index),format!("{label} [{}]",slot.hdu.map(|h|h.to_string()).unwrap_or_else(||crate::i18n::t("auto").into()))).clicked(){action=Some(Action::Select(index));}
+                    let size=ui.spacing().interact_size.y;
+                    if crate::icons::icon_button_sized(ui,crate::icons::Icon::Close,&format!("{}: {}",crate::i18n::t("Remove view"),slot.path),size).clicked(){close=Some(index);}
                 }}
                 let bytes=self.bytes() as f64/1048576.;let caption=if compact{format!("{bytes:.0}M")}else{format!("{} {bytes:.1} MiB",crate::i18n::t("Cache"))};
                 let cache=ui.add_sized([if compact{44.}else{110.},ui.spacing().interact_size.y],egui::Label::new(caption).truncate()).on_hover_text(format!("{} {bytes:.1} MiB · {}",crate::i18n::t("Cache"),crate::i18n::t("128 MiB LRU budget; active main and comparison images may exceed it.")));
@@ -348,8 +360,9 @@ impl Workspace {
             if ui.button(crate::i18n::t("Export all views")).clicked(){action=Some(Action::Export(self.slots.iter().map(|s|json!({"path":s.path,"hdu":s.hdu,"view":s.view,"apertures":s.apertures})).collect()));}
         });action
     }
-    /// Inline spectrum file tabs share the caller's single compact toolbar row.
-    /// 光谱文件标签嵌入调用者的紧凑单行，不再另建顶部面板。
+    /// Inline spectrum controls (Files menu + cache size) share the caller's compact row.
+    /// File tabs live only in the shared document row (`toolbar_with_documents`, UI-07).
+    /// 光谱行内只保留 Files 菜单与缓存提示；文件标签统一由共享文档行显示，不再重复一套。
     pub fn inline_spectrum(&mut self,ui:&mut egui::Ui)->Option<Action>{
         crate::ribbon::align_controls(ui);
         let mut action=None;
@@ -357,11 +370,6 @@ impl Workspace {
             if ui.button(crate::i18n::t("Add files…")).clicked(){self.open=true;ui.close();}
             if ui.button(crate::i18n::t("Copy session JSON")).clicked(){action=Some(Action::CopySession);ui.close();}
         });
-        for (index,slot) in self.slots.iter().enumerate(){
-            let label=slot.path.rsplit(['/', '\\']).next().unwrap_or(&slot.path);
-            if ui.selectable_label(self.selected==Some(index),format!("{label} [{}]",slot.hdu.map(|h|h.to_string()).unwrap_or_else(||"auto".into()))).on_hover_text(&slot.path).clicked(){action=Some(Action::Select(index));}
-            if ui.button("×").on_hover_text(crate::i18n::t("Remove view")).clicked(){action=Some(Action::Close(index));}
-        }
         ui.weak(format!("{:.0}M",self.bytes() as f64/1048576.)).on_hover_text(format!("{}: {:.1} MiB · {}",crate::i18n::t("Cache"),self.bytes() as f64/1048576.,crate::i18n::t("128 MiB LRU budget; active main and comparison images may exceed it.")));
         action
     }
@@ -437,7 +445,7 @@ mod merged_document_row_tests{
 mod spectrum_comparison_tests{
     use super::*;
     fn spectrum(path:&str)->Arc<FitsImage>{
-        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:Some(2),error_hdu:None,uncertainty_kind:"sigma".into(),note:String::new()};
+        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:Some(2),error_hdu:None,uncertainty_kind:"sigma".into(),note:String::new(),axis_kind:String::new()};
         Arc::new(FitsImage{info:fitsviewer_core::ImageInfo{path:path.into(),hdu:1,width:2,height:1,bitpix:-64,bscale:1.,bzero:0.,blank:None,hdus:vec![],header:String::new(),spectrum:Some(meta)},pixels:fitsviewer_core::RawPixels::F64(vec![1.,2.]),spectrum:Some(fitsviewer_core::SpectrumData{x:vec![4000.,5000.],error:Some(vec![0.1,0.2])})})
     }
     #[test]fn comparison_reuses_source_arrays_and_counts_axis_error_memory(){

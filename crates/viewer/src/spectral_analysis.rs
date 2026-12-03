@@ -73,12 +73,33 @@ pub struct Analysis{
 fn valid_interval(value:&[f64;2])->bool{value.iter().all(|n|n.is_finite()) && value[0]<value[1]}
 fn metric_needs_attention(metric:&Value)->bool{metric["status"]!="ok" || metric["uncertainty_status"]!="independent_pixel_MC"}
 fn summary_metric(metric:&Value)->bool{matches!(metric["key"].as_str(),Some("equivalent_width_observed"|"net_flux_observed")) || metric_needs_attention(metric)}
+/// Readable label for backend measurement / uncertainty status IDs; raw IDs stay in the hover text.
+/// 后端状态 ID → 易读短标签（经 t() 本地化）；原始 ID 保留在悬停提示中供科研核查。
+fn status_label(status:&str)->Option<&'static str>{
+    Some(match status{
+        "ok"=>"OK","unknown"=>"Unknown","unspecified"=>"Unspecified","failed"=>"Failed",
+        "multiple_peaks"=>"Multiple peaks","no_positive_peak"=>"No positive peak","truncated"=>"Profile truncated",
+        "mixed_sign_or_zero_area"=>"Mixed sign or zero area","undefined_continuum"=>"Undefined continuum",
+        "unsupported_air_wavelength"=>"Air wavelength unsupported","no_samples"=>"No samples","incomplete_region"=>"Incomplete region",
+        "independent_pixel_MC"=>"Monte Carlo (independent pixels)","insufficient_success"=>"Too few successful draws",
+        "not_available"=>"Uncertainty unavailable","disabled"=>"Uncertainty disabled",
+        "not_propagated_correlated_preview"=>"Not propagated (correlated preview)",
+        _=>return None,
+    })
+}
+fn status_text(status:&str)->&str{status_label(status).map(t).unwrap_or(status)}
 fn metric_ui(ui:&mut egui::Ui,metric:&Value){
     let value=metric["value"].as_f64().map(|value|format!("{value:.6e}")).unwrap_or_else(||"—".into());
     let uncertainty=metric["uncertainty"].as_f64().map(|error|format!(" ± {error:.3e}")).unwrap_or_default();
-    ui.label(format!("{}: {value}{uncertainty} {}",metric["name"].as_str().unwrap_or("Result"),metric["unit"].as_str().unwrap_or("")));
-    let state=format!("{} · {}",metric["status"].as_str().unwrap_or("unknown"),metric["uncertainty_status"].as_str().unwrap_or("unspecified"));
-    if metric_needs_attention(metric){ui.colored_label(egui::Color32::YELLOW,state);}else{ui.label(state);}
+    ui.horizontal_wrapped(|ui|{
+        ui.label(format!("{}:",metric["name"].as_str().unwrap_or("Result")));
+        ui.label(egui::RichText::new(format!("{value}{uncertainty}")).monospace());
+        ui.label(metric["unit"].as_str().unwrap_or(""));
+    });
+    let status=metric["status"].as_str().unwrap_or("unknown");let uncertainty_status=metric["uncertainty_status"].as_str().unwrap_or("unspecified");
+    let color=if metric_needs_attention(metric){ui.visuals().warn_fg_color}else{ui.visuals().weak_text_color()};
+    let badge=egui::RichText::new(format!("{} · {}",status_text(status),status_text(uncertainty_status))).small().color(color).background_color(color.gamma_multiply(0.12));
+    ui.label(badge).on_hover_text(format!("status={status} · uncertainty_status={uncertainty_status}"));
 }
 pub fn format_number(value:f64)->String{if value!=0. && (value.abs()<1e-4 || value.abs()>=1e7){format!("{value:.6e}")}else{format!("{value:.6}")}}
 fn scientific_drag(ui:&mut egui::Ui,value:&mut f64,speed:f64)->egui::Response{
@@ -183,20 +204,9 @@ impl Analysis{
         if !self.display.blackbody || self.display.blackbody_scale<0.{return None;}let rest=axis.vacuum(source)?/(1.+axis.redshift);
         planck_relative(rest,self.display.temperature,self.display.blackbody_pivot).map(|shape|shape*self.display.blackbody_scale/if self.display.preview=="Normalized"{self.flux_scale}else{1.}).filter(|value|value.is_finite())
     }
-    pub fn ui(&mut self,ui:&mut egui::Ui,image:&FitsImage,lines:&mut Controls,busy:bool,multi:&mut crate::multiview::Workspace)->Option<String>{
-        self.sync_context(lines);let before=serde_json::to_value(&self.parameters).unwrap();let mut action=None;
-        if !self.message.is_empty(){ui.label(t(&self.message));}
-        ui.horizontal_wrapped(|ui|{for task in ["Display","Measure","Process","Fit","Compare"]{ui.selectable_value(&mut self.task,task.into(),t(if task=="Fit"{"Model fit"}else{task}));}
-            crate::pro::information(ui,"analysis-info",|ui|{
-                let hints:&[&str]=match self.task.as_str(){
-                    "Display"=>&["Rest/velocity transform x only; flux is unchanged. Velocity uses the relativistic wavelength ratio.","SN preset wavelengths are approximate blended feature references, not velocity measurements.","Relative B_lambda shape normalized at the pivot; no absolute temperature fit, extinction or flux calibration is inferred."],
-                    "Compare"=>&["Layers: eye, order and opacity affect display only.","Display scale and offset only; flux units and resolution are not converted. No coadd."],
-                    "Process"=>&["Shift-drag selects a region. All windows and masks use original source coordinates.","Smoothing is a display preview; measurements use original samples."],
-                    "Fit"=>&["Shift-drag selects a region. All windows and masks use original source coordinates.","Baseline is fixed from continuum windows; parameters are not jointly fitted.","Initial value / lower bound / upper bound; widths and centers use source x units."],
-                    _=>&["Shift-drag selects a region. All windows and masks use original source coordinates."],
-                };for text in hints{ui.label(t(text));}
-            });
-        });
+    pub fn ui(&mut self,ui:&mut egui::Ui,image:&FitsImage,lines:&mut Controls,_busy:bool,multi:&mut crate::multiview::Workspace)->Option<String>{
+        self.sync_context(lines);let before=serde_json::to_value(&self.parameters).unwrap();
+        if !self.message.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,t(&self.message));}
         match self.task.as_str(){"Measure"=>self.results_ui(ui,"measure"),"Fit"=>self.results_ui(ui,"fit"),_=>{}}
         match self.task.as_str(){
             "Display"=>self.display_ui(ui,lines),
@@ -205,24 +215,21 @@ impl Analysis{
                 self.regions_ui(ui,image);
                 self.continuum_ui(ui);
                 match self.task.as_str(){
-                    "Measure"=>{ui.horizontal(|ui|{ui.label(t("Uncertainty draws"));ui.add(egui::DragValue::new(&mut self.parameters.mc_samples).range(0..=512));});
-                        if ui.add_enabled(!busy,egui::Button::new(t("Measure EW / flux / profile"))).clicked(){action=Some("measure".into());}},
+                    "Measure"=>{ui.horizontal(|ui|{ui.label(t("Uncertainty draws"));ui.add(egui::DragValue::new(&mut self.parameters.mc_samples).range(0..=512));});},
                     "Process"=>{
                         ui.horizontal(|ui|{ui.label(t("Smoothing"));egui::ComboBox::from_id_salt("smoothing-method").selected_text(t(&self.parameters.smooth_method)).show_ui(ui,|ui|{for name in ["boxcar","gaussian","savgol"]{ui.selectable_value(&mut self.parameters.smooth_method,name.into(),t(name));}});});
                         ui.horizontal(|ui|{ui.label(t("Window (odd samples)"));ui.add(egui::DragValue::new(&mut self.parameters.smooth_window).range(3..=1001).speed(2));});
-                        if self.parameters.smooth_method=="gaussian"{ui.add(egui::DragValue::new(&mut self.parameters.smooth_sigma).range(0.1..=333.).speed(0.1).prefix("sigma: "));}
+                        if self.parameters.smooth_method=="gaussian"{ui.add(egui::DragValue::new(&mut self.parameters.smooth_sigma).range(0.1..=333.).speed(0.1).prefix(t("Sigma: ")));}
                         if self.parameters.smooth_method=="savgol"{ui.add(egui::DragValue::new(&mut self.parameters.smooth_polyorder).range(0..=5).prefix(t("Polynomial degree: ")));}
-                        if ui.add_enabled(!busy,egui::Button::new(t("Preview smoothing"))).clicked(){action=Some("smooth".into());}
                     },
-                    "Fit"=>{self.fit_ui(ui);if ui.add_enabled(!busy,egui::Button::new(t("Fit bounded components"))).clicked(){action=Some("fit".into());}},_=>{}
+                    "Fit"=>{self.fit_ui(ui);},_=>{}
                 }
-                if ui.add_enabled(!busy,egui::Button::new(t("Preview continuum"))).clicked(){action=Some("continuum".into());}
                 self.preview_ui(ui);
             }
         }
         if before!=serde_json::to_value(&self.parameters).unwrap(){self.invalidate();}
         self.sync_context(lines);
-        action
+        None
     }
     fn regions_ui(&mut self,ui:&mut egui::Ui,image:&FitsImage){
         let speed=((self.parameters.region[1]-self.parameters.region[0]).abs()/300.).max(f64::MIN_POSITIVE);
@@ -231,7 +238,7 @@ impl Analysis{
         if self.parameters.continuum_windows.is_empty() && ui.small_button(t("Add continuum windows")).clicked(){let r=self.parameters.region;let d=(r[1]-r[0])*0.2;self.parameters.continuum_windows=vec![[r[0]-d,r[0]],[r[1],r[1]+d]];}
         for (index,range) in self.parameters.continuum_windows.iter_mut().enumerate(){interval_ui(ui,if index==0{"Left continuum"}else if index==1{"Right continuum"}else{"Continuum window"},range,speed);}
         egui::CollapsingHeader::new(t("Masks / copy regions")).id_salt("spectral-mask-editor").show(ui,|ui|{
-            let mut remove=None;for (index,range) in self.parameters.masks.iter_mut().enumerate(){ui.horizontal(|ui|{interval_ui(ui,"Mask",range,speed);if ui.small_button("x").clicked(){remove=Some(index);}});}if let Some(index)=remove{self.parameters.masks.remove(index);}
+            let mut remove=None;for (index,range) in self.parameters.masks.iter_mut().enumerate(){ui.horizontal(|ui|{interval_ui(ui,"Mask",range,speed);if crate::icons::ghost_icon_button(ui,crate::icons::Icon::Close,t("Remove"),20.,None).clicked(){remove=Some(index);}});}if let Some(index)=remove{self.parameters.masks.remove(index);}
             if self.parameters.masks.len()<32 && ui.small_button(t("Add mask")).clicked(){self.parameters.masks.push(self.parameters.region);}
             ui.checkbox(&mut self.keep_regions,t("Keep source-coordinate regions on file change"));
             if ui.button(t("Copy regions JSON")).clicked(){ui.ctx().copy_text(json!({"region":self.parameters.region,"continuum_windows":self.parameters.continuum_windows,"masks":self.parameters.masks}).to_string());}
@@ -244,22 +251,40 @@ impl Analysis{
     }
     fn continuum_ui(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{ui.label(t("Continuum"));egui::ComboBox::from_id_salt("continuum-method").selected_text(t(&self.parameters.continuum_method)).show_ui(ui,|ui|{for name in ["linear","poly"]{ui.selectable_value(&mut self.parameters.continuum_method,name.into(),t(name));}});
-            if self.parameters.continuum_method=="poly"{ui.add(egui::DragValue::new(&mut self.parameters.continuum_degree).range(0..=5));}else{self.parameters.continuum_degree=1;}});
+            if self.parameters.continuum_method=="poly"{ui.add(egui::DragValue::new(&mut self.parameters.continuum_degree).range(0..=5).prefix(t("Polynomial degree: ")));}else{self.parameters.continuum_degree=1;}});
     }
     fn preview_ui(&mut self,ui:&mut egui::Ui){
         ui.horizontal(|ui|{ui.label(t("Plot preview"));egui::ComboBox::from_id_salt("spectral-preview").selected_text(t(&self.display.preview)).show_ui(ui,|ui|{for name in ["Original","Normalized","Subtracted","Smoothed"]{ui.selectable_value(&mut self.display.preview,name.into(),t(name));}});});
         ui.checkbox(&mut self.display.show_original,t("Overlay original flux"));ui.checkbox(&mut self.display.show_continuum,t("Continuum preview"));ui.checkbox(&mut self.display.show_model,t("Model / components"));ui.checkbox(&mut self.display.show_residual,t("Residual panel"));
     }
     fn fit_ui(&mut self,ui:&mut egui::Ui){
-        let coordinate_speed=((self.parameters.region[1]-self.parameters.region[0]).abs()/1000.).max(f64::MIN_POSITIVE);let flux_scale=self.flux_scale;
+        let coordinate_speed=((self.parameters.region[1]-self.parameters.region[0]).abs()/1000.).max(f64::MIN_POSITIVE);let flux_scale=self.flux_scale;let region=self.parameters.region;
         ui.horizontal(|ui|{egui::ComboBox::from_id_salt("line-fit-profile").selected_text(t(&self.parameters.fit_profile)).show_ui(ui,|ui|{for name in ["gaussian","voigt"]{ui.selectable_value(&mut self.parameters.fit_profile,name.into(),t(name));}});
             let mut count=self.parameters.components.len();if ui.add(egui::DragValue::new(&mut count).range(1..=4).prefix(t("Components: "))).changed(){self.reset_components(count);}});
         ui.checkbox(&mut self.parameters.fit_include_continuum,t("Include fixed fitted continuum"));
         if ui.small_button(t("Reset component guesses / bounds")).clicked(){self.reset_components(self.parameters.components.len());}
         for (index,component) in self.parameters.components.iter_mut().enumerate(){egui::CollapsingHeader::new(format!("{} {}",t("Component"),index+1)).id_salt(("fit-component",index)).default_open(index==0).show(ui,|ui|{
-            let mut fields=vec![("Amplitude",&mut component.amplitude,&mut component.bounds.amplitude),("Center",&mut component.center,&mut component.bounds.center)];
-            if self.parameters.fit_profile=="gaussian"{fields.push(("Sigma",&mut component.sigma,&mut component.bounds.sigma));}else{fields.push(("Gaussian FWHM",&mut component.fwhm_g,&mut component.bounds.fwhm_g));fields.push(("Lorentz FWHM",&mut component.fwhm_l,&mut component.bounds.fwhm_l));}
-            for (name,value,bounds) in fields{ui.label(t(name));ui.horizontal(|ui|{let speed=if name=="Amplitude"{value.abs().max(flux_scale)*0.005}else{coordinate_speed};scientific_drag(ui,value,speed);for bound in bounds{let speed=if name=="Amplitude"{bound.abs().max(flux_scale)*0.005}else{coordinate_speed};scientific_drag(ui,bound,speed);}});}
+            let mut fields=vec![("Amplitude",&mut component.amplitude,&mut component.bounds.amplitude,false),("Center",&mut component.center,&mut component.bounds.center,false)];
+            if self.parameters.fit_profile=="gaussian"{fields.push(("Sigma",&mut component.sigma,&mut component.bounds.sigma,true));}else{fields.push(("Gaussian FWHM",&mut component.fwhm_g,&mut component.bounds.fwhm_g,true));fields.push(("Lorentz FWHM",&mut component.fwhm_l,&mut component.bounds.fwhm_l,true));}
+            let mut any_invalid=false;
+            egui::Grid::new(("fit-component-grid",index)).num_columns(4).spacing(egui::vec2(6.,4.)).show(ui,|ui|{
+                ui.weak(t("Parameter"));ui.weak(t("Initial value"));ui.weak(t("Lower bound"));ui.weak(t("Upper bound"));ui.end_row();
+                for (name,value,bounds,positive) in fields{
+                    let invalid=!valid_interval(bounds) || !value.is_finite() || *value<=bounds[0] || *value>=bounds[1] || (positive && bounds[0]<=0.) || (name=="Center" && (*value<region[0] || *value>region[1]));
+                    if invalid{any_invalid=true;}
+                    if invalid{ui.colored_label(ui.visuals().error_fg_color,t(name));}else{ui.label(t(name));}
+                    let speed=if name=="Amplitude"{value.abs().max(flux_scale)*0.005}else{coordinate_speed};
+                    let r_val=scientific_drag(ui,value,speed);
+                    if invalid{ui.painter().rect_stroke(r_val.rect,3.,egui::Stroke::new(1.,ui.visuals().error_fg_color),egui::StrokeKind::Inside);}
+                    for bound in bounds{
+                        let speed=if name=="Amplitude"{bound.abs().max(flux_scale)*0.005}else{coordinate_speed};
+                        let r_b=scientific_drag(ui,bound,speed);
+                        if invalid{ui.painter().rect_stroke(r_b.rect,3.,egui::Stroke::new(1.,ui.visuals().error_fg_color),egui::StrokeKind::Inside);}
+                    }
+                    ui.end_row();
+                }
+            });
+            if any_invalid{ui.colored_label(ui.visuals().error_fg_color,t("Each fit initial value must lie strictly within finite bounds; centers must lie in the region"));}
         });}
     }
     fn results_ui(&self,ui:&mut egui::Ui,action:&str){
@@ -267,9 +292,9 @@ impl Analysis{
             if action=="fit" && result["fit"].is_object(){let fit=&result["fit"];
                 ui.strong(format!("{} · {}",t("Fit status"),fit["success"].as_bool().map(|ok|t(if ok{"Converged"}else{"Failed"})).unwrap_or(t("Unknown"))));
                 let chi=fit["reduced_chi2"].as_f64().map(|v|format!("{v:.5}")).unwrap_or_else(||t("not computed").into());
-                ui.label(format!("χ² / dof: {chi} · dof {} · N {}",fit["dof"],fit["samples"]));
+                ui.horizontal_wrapped(|ui|{ui.label("χ² / dof:");ui.label(egui::RichText::new(format!("{chi} · dof {} · N {}",fit["dof"],fit["samples"])).monospace());});
                 ui.label(t(if fit["weighted"]==true{"Weighted by source sigma; inspect residuals and model assumptions."}else{"Unweighted fit; formal parameter errors are unavailable."}));
-                if let Some(components)=result["components"].as_array(){for (index,component) in components.iter().enumerate(){let center=component["center"].as_f64().map(format_number).unwrap_or_else(||"—".into());let error=component["uncertainty"]["center"].as_f64().map(|v|format!(" ± {}",format_number(v))).unwrap_or_default();ui.label(format!("{} {} · {} {center}{error} {}",t("Component"),index+1,t("Center"),self.unit));}}
+                if let Some(components)=result["components"].as_array(){for (index,component) in components.iter().enumerate(){let center=component["center"].as_f64().map(format_number).unwrap_or_else(||"—".into());let error=component["uncertainty"]["center"].as_f64().map(|v|format!(" ± {}",format_number(v))).unwrap_or_default();ui.horizontal_wrapped(|ui|{ui.label(format!("{} {} · {}",t("Component"),index+1,t("Center")));ui.label(egui::RichText::new(format!("{center}{error}")).monospace());ui.label(t(&self.unit));});}}
                 if fit["boundary_parameters"].as_array().is_some_and(|v|!v.is_empty()) || fit["covariance_status"]=="rank_deficient"{ui.label(t("Bounds or covariance warning: inspect fit details."));}
             }
             if let Some(metrics)=result["metrics"].as_array(){for metric in metrics.iter().filter(|metric|summary_metric(metric)){metric_ui(ui,metric);}}
@@ -280,10 +305,7 @@ impl Analysis{
         }
     }
     fn display_ui(&mut self,ui:&mut egui::Ui,lines:&mut Controls){
-        let old_context=(lines.unit.clone(),lines.air);
-        ui.horizontal(|ui|{ui.label(t("Wavelength unit"));egui::ComboBox::from_id_salt("analysis-unit").selected_text(t(&lines.unit)).show_ui(ui,|ui|{for unit in ["Select unit","Angstrom","nm","um"]{if ui.selectable_value(&mut lines.unit,unit.into(),t(unit)).changed(){lines.manual_unit=true;lines.candidates.clear();}}});});
-        ui.horizontal(|ui|{ui.label(t("Redshift z"));ui.add(egui::DragValue::new(&mut lines.redshift).range(-0.999..=20.).speed(0.00001).max_decimals(7));});
-        ui.checkbox(&mut lines.air,t("Observed axis is air wavelength"));
+        lines.context_bar(ui);
         ui.horizontal(|ui|{ui.label(t("Display axis"));egui::ComboBox::from_id_salt("spectral-axis").selected_text(t(&self.display.axis)).show_ui(ui,|ui|{for name in ["Observed","Rest","Velocity"]{ui.selectable_value(&mut self.display.axis,name.into(),t(name));}});});
         ui.add(egui::DragValue::new(&mut self.display.reference).range(1. ..=1e7).speed(0.1).prefix(t("Vacuum reference (A): ")));
         egui::CollapsingHeader::new(t("SN / custom reference lines")).id_salt("sn-reference-lines").show(ui,|ui|{
@@ -291,8 +313,8 @@ impl Analysis{
                 if ui.small_button(format!("{name} ({medium})")).clicked() && self.display.custom_lines.len()<32{self.display.custom_lines.push(CustomLine{name:name.into(),rest,medium:medium.into(),show:true});}
             }
             if ui.small_button(t("Add custom line")).clicked() && self.display.custom_lines.len()<32{self.display.custom_lines.push(CustomLine::default());}
-            let mut remove=None;for (index,line) in self.display.custom_lines.iter_mut().enumerate(){ui.horizontal(|ui|{ui.checkbox(&mut line.show,"");ui.add(egui::TextEdit::singleline(&mut line.name).desired_width(95.));if ui.small_button("x").clicked(){remove=Some(index);}});
-                ui.horizontal(|ui|{ui.add(egui::DragValue::new(&mut line.rest).range(1. ..=1e7).speed(0.1));egui::ComboBox::from_id_salt(("custom-medium",index)).selected_text(t(&line.medium)).show_ui(ui,|ui|{for medium in ["air","vacuum"]{ui.selectable_value(&mut line.medium,medium.into(),t(medium));}});});}if let Some(index)=remove{self.display.custom_lines.remove(index);}
+            let mut remove=None;for (index,line) in self.display.custom_lines.iter_mut().enumerate(){ui.horizontal(|ui|{ui.checkbox(&mut line.show,"");ui.label(t("Name"));ui.add(egui::TextEdit::singleline(&mut line.name).desired_width(90.));if crate::icons::ghost_icon_button(ui,crate::icons::Icon::Close,t("Remove"),20.,None).clicked(){remove=Some(index);}});
+                ui.horizontal(|ui|{ui.label(t("Rest wavelength"));ui.add(egui::DragValue::new(&mut line.rest).range(1. ..=1e7).speed(0.1));egui::ComboBox::from_id_salt(("custom-medium",index)).selected_text(t(&line.medium)).show_ui(ui,|ui|{for medium in ["air","vacuum"]{ui.selectable_value(&mut line.medium,medium.into(),t(medium));}});});}if let Some(index)=remove{self.display.custom_lines.remove(index);}
         });
         ui.separator();ui.checkbox(&mut self.display.blackbody,t("Relative blackbody reference"));
         if self.display.blackbody{
@@ -303,7 +325,6 @@ impl Analysis{
             ui.horizontal(|ui|{ui.label(t("Relative scale"));if scientific_drag(ui,&mut self.display.blackbody_scale,self.flux_scale*0.005).changed(){self.display.blackbody_scale=self.display.blackbody_scale.max(0.);}});
             ui.add(egui::DragValue::new(&mut self.display.blackbody_pivot).range(100. ..=1e7).speed(10.).prefix(t("Rest vacuum pivot (A): ")));
         }
-        if old_context!=(lines.unit.clone(),lines.air){lines.candidates.clear();lines.candidates_source.clear();}
         self.preview_ui(ui);
     }
     pub fn paint_regions(&self,painter:&egui::Painter,rect:Rect,bounds:[f64;4],axis:AxisTransform){
@@ -364,7 +385,7 @@ mod tests{
         analysis.configure(&json!({"parameters":{"region":[2.,3.]}})).unwrap();assert!(analysis.revision>revision);assert!(analysis.results.is_empty());
     }
     #[test]fn fit_requests_send_only_selected_profile_fields_and_keep_editable_guesses(){
-        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new()};
+        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new(),axis_kind:String::new()};
         let image=FitsImage{info:fitsviewer_core::ImageInfo{path:"real-protocol-test.fits".into(),hdu:1,width:3,height:1,bitpix:-64,bscale:1.,bzero:0.,blank:None,hdus:vec![],header:String::new(),spectrum:Some(meta)},pixels:fitsviewer_core::RawPixels::F64(vec![1.,2.,1.]),spectrum:Some(fitsviewer_core::SpectrumData{x:vec![4000.,5000.,6000.],error:None})};
         let lines=Controls::new(&image);let mut analysis=Analysis::new(&image,None);
         for (profile,expected) in [("gaussian",vec!["amplitude","center","sigma"]),("voigt",vec!["amplitude","center","fwhm_g","fwhm_l"]) ]{

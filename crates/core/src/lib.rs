@@ -43,6 +43,8 @@ pub struct ImageInfo {
 pub struct SpectrumMeta {
     pub x_label: String,
     pub x_unit: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub axis_kind: String,
     pub y_label: String,
     pub y_unit: String,
     pub columns: Vec<String>,
@@ -154,7 +156,7 @@ impl RawPixels {
             Self::F64(v) => v[i].to_string(),
         }
     }
-    fn numeric(&self, i: usize, blank: Option<i64>) -> Option<f64> {
+    fn numeric(&self, i: usize, info: &ImageInfo) -> Option<f64> {
         if i >= self.len() { return None; }
         let integer = match self {
             Self::U8(v) => Some(v[i] as i64),
@@ -163,8 +165,19 @@ impl RawPixels {
             Self::I64(v) => Some(v[i]),
             _ => None,
         };
-        if integer.is_some() && integer == blank {
+        if integer.is_some() && integer == info.blank {
             return None;
+        }
+        if let Self::I64(values) = self {
+            let raw = values[i];
+            // Delay the float conversion until after cancellation between a
+            // large signed sample and the scale/offset (including uint64 FITS).
+            if let Some(scaled) = integral_coefficient(info.bscale, &info.header, "BSCALE  =")
+                .and_then(|scale| i128::from(raw).checked_mul(scale))
+                .and_then(|scaled| scaled.checked_add(integral_coefficient(info.bzero, &info.header, "BZERO   =")?))
+            {
+                return Some(scaled as f64);
+            }
         }
         let value = match self {
             Self::Unavailable => return None,
@@ -175,8 +188,58 @@ impl RawPixels {
             Self::F32(v) => v[i] as f64,
             Self::F64(v) => v[i],
         };
+        let value = value.mul_add(info.bscale, info.bzero);
         value.is_finite().then_some(value)
     }
+}
+
+// Above this magnitude distinct integral card values can round to the same f64.
+const F64_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.;
+
+fn integral_coefficient(value: f64, header: &str, keyword: &str) -> Option<i128> {
+    if value.fract() != 0. {
+        return None;
+    }
+    if value.abs() >= F64_INTEGER_LIMIT {
+        if let Some(card) = header.lines().find_map(|line| line.strip_prefix(keyword)) {
+            return decimal_integer(card.split('/').next()?.trim());
+        }
+    }
+    let minimum = i128::MIN as f64;
+    (value >= minimum && value < -minimum).then(|| value as i128)
+}
+
+fn decimal_integer(text: &str) -> Option<i128> {
+    if let Ok(value) = text.parse() {
+        return Some(value);
+    }
+    let (mantissa, exponent) = match text.split_once(['D', 'd', 'E', 'e']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let negative = mantissa.starts_with('-');
+    let mantissa = mantissa.trim_start_matches(['+', '-']);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digit_count = i64::try_from(whole.len() + fraction.len()).ok()?;
+    let decimals = i64::try_from(fraction.len()).ok()? - i64::from(exponent);
+    let mut value = 0i128;
+    for (index, byte) in whole.bytes().chain(fraction.bytes()).enumerate() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if digit_count - index as i64 <= decimals {
+            if byte != b'0' {
+                return None;
+            }
+        } else {
+            // Accumulate negatively so i128::MIN is representable.
+            value = value.checked_mul(10)?.checked_sub(i128::from(byte - b'0'))?;
+        }
+    }
+    if value != 0 && decimals < 0 {
+        value = value.checked_mul(10i128.checked_pow(u32::try_from(-decimals).ok()?)?)?;
+    }
+    if negative { Some(value) } else { value.checked_neg() }
 }
 
 #[derive(Clone, Debug)]
@@ -189,9 +252,7 @@ pub struct FitsImage {
 
 impl FitsImage {
     pub fn physical(&self, i: usize) -> Option<f64> {
-        let value = self.pixels.numeric(i, self.info.blank)?;
-        let value = value.mul_add(self.info.bscale, self.info.bzero);
-        value.is_finite().then_some(value)
+        self.pixels.numeric(i, &self.info)
     }
     /// Binary framing preserves i64/f64 and NaNs across HTTP, without JSON arrays.
     /// 二进制封包保留 i64/f64 和 NaN，避免把像素数组转换成 JSON。
@@ -304,7 +365,7 @@ fn checked_pixels(width: usize, height: usize) -> Result<usize, String> {
 #[cfg(any(not(target_arch = "wasm32"),feature="offline"))]
 mod reader;
 #[cfg(not(target_arch = "wasm32"))]
-pub use reader::{load_file, load_file_with_options, load_header};
+pub use reader::{load_file, load_file_with_options, load_header, validate_fits_file};
 #[cfg(any(not(target_arch = "wasm32"),feature="offline"))]
 pub use reader::load_bytes_with_options;
 

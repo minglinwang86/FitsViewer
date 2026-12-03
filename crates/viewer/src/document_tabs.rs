@@ -83,12 +83,12 @@ impl Tabs {
             egui::ScrollArea::horizontal().id_salt("document-tab-strip").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui,|ui|{ui.horizontal(|ui|{
             for (index,slot) in self.slots.iter().enumerate(){ui.push_id(index,|ui|{
                 let name=slot.path.rsplit(['/', '\\']).next().unwrap_or(&slot.path);
-                let height=ui.spacing().interact_size.y;let label=format!("{name} [{}]",slot.hdu.map(|h|h.to_string()).unwrap_or_else(||"auto".into()));
+                let height=ui.spacing().interact_size.y;let label=format!("{name} [{}]",slot.hdu.map(|h|h.to_string()).unwrap_or_else(||crate::i18n::t("auto").into()));
                 let tooltip=if slot.path.starts_with("local://"){name}else{&slot.path};
                 let response=ui.add_sized([label_width,height],egui::Button::selectable(self.selected==Some(index),label).truncate()).on_hover_text(tooltip);
                 if reveal && self.selected==Some(index){response.scroll_to_me(Some(egui::Align::Center));}
                 if response.clicked(){action=Some(Action::Select(index));}
-                let close=ui.add_sized([height,height],egui::Button::new("×")).on_hover_text(crate::i18n::t("Close document tab"));
+                let close=crate::icons::icon_button_sized(ui,crate::icons::Icon::Close,crate::i18n::t("Close document tab"),height);
                 if close.clicked(){action=Some(Action::Close(index));}
                 let rect=|r:egui::Rect|[r.min.x,r.min.y,r.max.x,r.max.y];buttons.push(json!({"index":index,"select":rect(response.rect),"close":rect(close.rect)}));
             });}

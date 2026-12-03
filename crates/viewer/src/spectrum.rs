@@ -10,6 +10,33 @@ pub struct Plot {
     axis:Option<AxisTransform>,preview:String,overlay_signature:String,display_generation:u64,selection_start:Option<f64>,selection_target:String,
 }
 impl Default for Plot{fn default()->Self{Self{bounds:[0.,1.,0.,1.],fit:true,errors:true,axis:None,preview:String::new(),overlay_signature:String::new(),display_generation:0,selection_start:None,selection_target:String::new()}}}
+// Shared curve colors: the legend swatches must reuse exactly these values.
+// 曲线颜色统一常量：图例色块与曲线严格同色。
+const ORIGINAL_COLOR:Color32=Color32::from_rgb(110,220,235);
+const PRIMARY_COLOR:Color32=Color32::from_rgb(210,140,245);
+const CONTINUUM_COLOR:Color32=Color32::from_rgb(115,220,125);
+const SMOOTH_COLOR:Color32=Color32::from_rgb(215,135,245);
+const MODEL_COLOR:Color32=Color32::from_rgb(255,150,85);
+const COMPONENT_COLOR:Color32=Color32::from_rgb(160,135,85);
+const BLACKBODY_COLOR:Color32=Color32::from_rgb(250,110,125);
+const LAYER_COLORS:[Color32;4]=[Color32::from_rgb(245,170,115),Color32::from_rgb(170,185,255),Color32::from_rgb(225,150,205),Color32::from_rgb(140,225,180)];
+/// Compact top-right legend listing only the series actually painted this frame.
+/// 右上角紧凑图例：只列出本帧实际绘制的曲线；背景/边框取自当前主题 visuals。
+fn paint_legend(painter:&egui::Painter,rect:Rect,visuals:&egui::Visuals,entries:&[(String,Color32)]){
+    if entries.is_empty(){return;}
+    let (pad,swatch,row)=(5_f32,14_f32,14_f32);
+    let galleys=entries.iter().map(|(label,_)|painter.layout_no_wrap(label.clone(),egui::FontId::proportional(11.),visuals.text_color())).collect::<Vec<_>>();
+    let width=galleys.iter().map(|galley|galley.size().x).fold(0_f32,f32::max)+swatch+pad*3.;
+    let panel=Rect::from_min_size(Pos2::new(rect.right()-width-6.,rect.top()+6.),Vec2::new(width,row*entries.len() as f32+pad*2.));
+    if panel.left()<rect.left() || panel.bottom()>rect.bottom(){return;}
+    painter.rect_filled(panel,3.,visuals.extreme_bg_color.gamma_multiply(0.82));
+    painter.rect_stroke(panel,3.,visuals.widgets.noninteractive.bg_stroke,egui::StrokeKind::Inside);
+    for (index,((_,color),galley)) in entries.iter().zip(galleys).enumerate(){
+        let y=panel.top()+pad+row*(index as f32+0.5);let left=panel.left()+pad;
+        painter.line_segment([Pos2::new(left,y),Pos2::new(left+swatch,y)],Stroke::new(2.5_f32,*color));
+        painter.galley(Pos2::new(left+swatch+pad,y-galley.size().y/2.),galley,visuals.text_color());
+    }
+}
 
 
 pub fn comparison_x(source:f64,layer:&SpectrumLayer,main:AxisTransform)->Option<f64>{
@@ -65,35 +92,44 @@ impl Plot{
             painter.text(Pos2::new(screen(rect,self.bounds,x,self.bounds[2]).x,rect.bottom()+3.),egui::Align2::CENTER_TOP,format!("{x:.3}"),egui::FontId::proportional(11.),Color32::GRAY);
             painter.text(Pos2::new(rect.left()-4.,screen(rect,self.bounds,self.bounds[0],y).y),egui::Align2::RIGHT_CENTER,format!("{y:.2e}"),egui::FontId::proportional(11.),Color32::GRAY);
         }
-        let unit=lines.filter(|lines|lines.ready()).map(|lines|if lines.manual_unit{format!("{} ({})",lines.unit,crate::i18n::t("manual interpretation"))}else{lines.unit.clone()}).unwrap_or_else(||if meta.x_unit.is_empty(){"unit unknown".into()}else{meta.x_unit.clone()});
-        let x_label=match axis.mode{1=>format!("{} [{}] · vacuum",crate::i18n::t("Rest wavelength"),unit),2=>format!("{} [km/s] · lambda0={:.3} A vacuum",crate::i18n::t("Velocity"),axis.reference),_=>format!("{} [{}]",meta.x_label,unit)};
+        let unit=lines.filter(|lines|lines.ready()).map(|lines|if lines.manual_unit{format!("{} ({})",lines.unit,crate::i18n::t("manual interpretation"))}else{lines.unit.clone()}).unwrap_or_else(||if meta.x_unit.is_empty(){crate::i18n::t("unit unknown").into()}else{meta.x_unit.clone()});
+        let x_label=match axis.mode{1=>format!("{} [{}] · {}",crate::i18n::t("Rest wavelength"),unit,crate::i18n::t("vacuum")),2=>format!("{} [km/s] · lambda0={:.3} A {}",crate::i18n::t("Velocity"),axis.reference,crate::i18n::t("vacuum")),_=>format!("{} [{}]",meta.x_label,unit)};
         painter.text(Pos2::new(rect.center().x,response.rect.bottom()-2.),egui::Align2::CENTER_BOTTOM,x_label,egui::FontId::proportional(13.),Color32::LIGHT_GRAY);
-        let y_label=if preview=="Normalized" && primary.is_some(){crate::i18n::t("Normalized flux (relative)").to_owned()}else{format!("{} [{}]",meta.y_label,if meta.y_unit.is_empty(){"unit unknown"}else{&meta.y_unit})};
+        let y_label=if preview=="Normalized" && primary.is_some(){crate::i18n::t("Normalized flux (relative)").to_owned()}else{format!("{} [{}]",meta.y_label,if meta.y_unit.is_empty(){crate::i18n::t("unit unknown")}else{&meta.y_unit})};
         painter.text(Pos2::new(rect.left(),response.rect.top()+3.),egui::Align2::LEFT_TOP,y_label,egui::FontId::proportional(13.),Color32::LIGHT_GRAY);
         if let Some(analysis)=analysis.as_ref(){analysis.paint_regions(&painter,rect,self.bounds,axis);}
         if source_style.0 && self.errors && original && primary.is_none(){if let Some(errors)=&data.error{let clipped=painter.with_clip_rect(rect);for index in (0..data.x.len()).step_by((data.x.len()/1500).max(1)){
             if let (Some(x),Some(y))=(axis.forward(data.x[index]),image.physical(index).filter(|_|errors[index].is_finite())){clipped.line_segment([screen(rect,self.bounds,x,y-errors[index]),screen(rect,self.bounds,x,y+errors[index])],Stroke::new(1_f32,Color32::from_rgba_unmultiplied(130,145,160,85).gamma_multiply(source_style.1.clamp(0.,1.))));}
         }}}
+        let source_alpha=source_style.1.clamp(0.,1.);
+        let mut legend:Vec<(String,Color32)>=Vec::new();
+        if source_style.0 && source_style.1>0.{
+            if original{legend.push((crate::i18n::t("Original").to_owned(),ORIGINAL_COLOR.gamma_multiply(source_alpha)));}
+            if primary.is_some(){legend.push((crate::i18n::t(preview.as_str()).to_owned(),PRIMARY_COLOR.gamma_multiply(source_alpha)));}
+        }
         let paint_source=||{if source_style.0 && source_style.1>0.{
-            if original{draw_curve(&painter,rect,self.bounds,&data.x,|x|axis.forward(x),|index|image.physical(index),Color32::from_rgb(110,220,235).gamma_multiply(source_style.1.clamp(0.,1.)));}
-            if let Some(series)=primary{draw_curve(&painter,rect,self.bounds,&series.x,|x|axis.forward(x),|index|series.y[index].is_finite().then_some(series.y[index]),Color32::from_rgb(210,140,245).gamma_multiply(source_style.1.clamp(0.,1.)));}
+            if original{draw_curve(&painter,rect,self.bounds,&data.x,|x|axis.forward(x),|index|image.physical(index),ORIGINAL_COLOR.gamma_multiply(source_alpha));}
+            if let Some(series)=primary{draw_curve(&painter,rect,self.bounds,&series.x,|x|axis.forward(x),|index|series.y[index].is_finite().then_some(series.y[index]),PRIMARY_COLOR.gamma_multiply(source_alpha));}
         }};
-        let colors=[Color32::from_rgb(245,170,115),Color32::from_rgb(170,185,255),Color32::from_rgb(225,150,205),Color32::from_rgb(140,225,180)];
         let mut base_painted=false;
         for (index,layer) in layers.iter().enumerate(){if !base_painted && layer.order>=source_order{paint_source();base_painted=true;}
             if let Some(data)=&layer.image.spectrum{
-                draw_curve(&painter,rect,self.bounds,&data.x,|x|comparison_x(x,layer,axis),|sample|layer.image.physical(sample).map(|y|y*layer.scale+layer.offset),colors[index%colors.len()].gamma_multiply(layer.opacity.clamp(0.,1.)));
-                painter.text(Pos2::new(rect.left()+6.,rect.top()+55.+index as f32*14.),egui::Align2::LEFT_TOP,format!("{} {} · x{:.3} {}",layer.label,layer.epoch,layer.scale,crate::spectral_analysis::format_number(layer.offset)),egui::FontId::proportional(11.),colors[index%colors.len()].gamma_multiply(layer.opacity.clamp(0.,1.)));
+                let color=LAYER_COLORS[index%LAYER_COLORS.len()].gamma_multiply(layer.opacity.clamp(0.,1.));
+                draw_curve(&painter,rect,self.bounds,&data.x,|x|comparison_x(x,layer,axis),|sample|layer.image.physical(sample).map(|y|y*layer.scale+layer.offset),color);
+                legend.push((format!("{} {} · x{:.3} {}",layer.label,layer.epoch,layer.scale,crate::spectral_analysis::format_number(layer.offset)),color));
             }
         }if !base_painted{paint_source();}
         if let Some(analysis)=analysis.as_ref(){
             if preview!="Normalized"{for series in &analysis.series{
-                let color=match series.kind.as_str(){"continuum" if analysis.display.show_continuum=>Some(Color32::from_rgb(115,220,125)),"smooth" if preview=="Original"=>Some(Color32::from_rgb(215,135,245)),"model" if analysis.display.show_model=>Some(Color32::from_rgb(255,150,85)),"component" if analysis.display.show_model=>Some(Color32::from_rgb(160,135,85)),_=>None};
-                if let Some(color)=color{draw_curve(&painter,rect,self.bounds,&series.x,|x|axis.forward(x),|index|series.y[index].is_finite().then_some(series.y[index]),color);}
+                let style=match series.kind.as_str(){"continuum" if analysis.display.show_continuum=>Some((CONTINUUM_COLOR,"Continuum")),"smooth" if preview=="Original"=>Some((SMOOTH_COLOR,"Smoothed")),"model" if analysis.display.show_model=>Some((MODEL_COLOR,"Model")),"component" if analysis.display.show_model=>Some((COMPONENT_COLOR,"Component")),_=>None};
+                if let Some((color,label))=style{
+                    draw_curve(&painter,rect,self.bounds,&series.x,|x|axis.forward(x),|index|series.y[index].is_finite().then_some(series.y[index]),color);
+                    let label=crate::i18n::t(label).to_owned();if !legend.iter().any(|(existing,_)|*existing==label){legend.push((label,color));}
+                }
             }}
             if analysis.display.blackbody && lines.is_some_and(|lines|lines.ready()){
                 let mut points=Vec::new();for index in 0..=500{let x=self.bounds[0]+(self.bounds[1]-self.bounds[0])*index as f64/500.;if let Some(source)=axis.inverse(x){if let Some(y)=analysis.blackbody(source,axis){let point=screen(rect,self.bounds,x,y);if point.is_finite(){points.push(point);}}}}
-                if points.len()>1{painter.with_clip_rect(rect).add(egui::Shape::line(points,Stroke::new(1.5_f32,Color32::from_rgb(250,110,125))));}
+                if points.len()>1{painter.with_clip_rect(rect).add(egui::Shape::line(points,Stroke::new(1.5_f32,BLACKBODY_COLOR)));legend.push((crate::i18n::t("Blackbody").to_owned(),BLACKBODY_COLOR));}
             }
             for line in analysis.display.custom_lines.iter().filter(|line|line.show){
                 let rest=if line.medium=="air"{AxisTransform{air:true,..AxisTransform::observed()}.vacuum(line.rest)}else{Some(line.rest)};
@@ -109,6 +145,7 @@ impl Plot{
             draw_curve(&painter,residual_rect,bounds,&residual.x,|x|axis.forward(x),|index|residual.y[index].is_finite().then_some(residual.y[index]),Color32::LIGHT_GREEN);
             painter.text(residual_rect.left_top(),egui::Align2::LEFT_TOP,crate::i18n::t("Residual (source flux units)"),egui::FontId::proportional(10.),Color32::GRAY);
         }
+        paint_legend(&painter,rect,ui.visuals(),&legend);
         if let (Some(start),Some(position))=(self.selection_start,response.interact_pointer_pos()){if let Some(x)=axis.forward(start){let left=screen(rect,self.bounds,x,self.bounds[2]).x;painter.with_clip_rect(rect).rect_filled(Rect::from_min_max(Pos2::new(left.min(position.x),rect.top()),Pos2::new(left.max(position.x),rect.bottom())),0.,Color32::from_rgba_unmultiplied(140,180,255,45));}}
         if let Some(position)=response.hover_pos().filter(|position|rect.contains(*position)){
             let shown=self.bounds[0]+f64::from((position.x-rect.left())/rect.width())*(self.bounds[1]-self.bounds[0]);if let Some(target)=axis.inverse(shown){
@@ -129,7 +166,7 @@ mod tests{
         assert!(residual_extent(&[0.,0.],1e-17)>0.);
     }
     #[test]fn arriving_normalized_preview_refits_from_physical_flux(){
-        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec!["wave".into(),"flux".into()],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new()};
+        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec!["wave".into(),"flux".into()],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new(),axis_kind:String::new()};
         let image=FitsImage{info:fitsviewer_core::ImageInfo{path:"numeric-fixture".into(),hdu:0,width:2,height:1,bitpix:-64,bscale:1.,bzero:0.,blank:None,hdus:vec![],header:String::new(),spectrum:Some(meta)},pixels:fitsviewer_core::RawPixels::F64(vec![1e-17,2e-17]),spectrum:Some(fitsviewer_core::SpectrumData{x:vec![4000.,5000.],error:None})};
         let lines=Controls::new(&image);let mut analysis=Analysis::new(&image,None);analysis.sync_context(&lines);analysis.display.preview="Normalized".into();let mut plot=Plot::default();let ctx=egui::Context::default();
         let input=||egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(800.,600.))),..Default::default()};

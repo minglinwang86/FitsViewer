@@ -5,12 +5,12 @@ use serde_json::{json,Value};
 use crate::i18n::t;
 
 pub fn action(operation:&str)->&'static str{match operation{
-    "identify_stars"=>"▶ Identify catalogue objects","detect_stars"=>"▶ Detect local candidates",
-    "detect_lines"=>"▶ Detect traces","trace_curve"=>"▶ Track curve","line_profile"=>"▶ Extract profile",
-    "catalogue"=>"▶ Overlay catalogue","xmatch"|"xmatch_cds"=>"▶ Match coordinates",
-    "archive_search"|"vo_query"=>"▶ Search observations","reproject"=>"▶ Reproject preview",
-    "rgb"=>"▶ Compose RGB","export"=>"▶ Export figure","math_preview"=>"▶ Preview MathText",
-    "vo_download"=>"▶ Download resource","vo_datalink"=>"▶ Resolve product links",_=>"Run",
+    "identify_stars"=>"Identify catalogue objects","detect_stars"=>"Detect local candidates",
+    "detect_lines"=>"Detect traces","trace_curve"=>"Track curve","line_profile"=>"Extract profile",
+    "catalogue"=>"Overlay catalogue","xmatch"|"xmatch_cds"=>"Match coordinates",
+    "archive_search"|"vo_query"=>"Search observations","reproject"=>"Reproject preview",
+    "rgb"=>"Compose RGB","export"=>"Export figure","math_preview"=>"Preview MathText",
+    "vo_download"=>"Download resource","vo_datalink"=>"Resolve product links",_=>"Run",
 }}
 pub fn validate(operation:&str,params:&Value)->Option<&'static str>{
     let path=|key:&str|params[key].as_str().is_some_and(|s|!s.trim().is_empty());

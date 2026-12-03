@@ -134,5 +134,70 @@ class ClientTests(unittest.TestCase):
                     ViewerClient.from_runtime(path)
 
 
+class SelectionWaitRegressionTests(unittest.TestCase):
+    def test_slow_poll_uses_remaining_budget_and_preserves_timeout_on_cancel_failure(self):
+        client = ViewerClient("http://127.0.0.1:12345", token="fixture", request_timeout=5)
+        obj = Selection(client, snapshot(), origin=0, timeout=600, requested_hdu=1)
+        client._opener = Mock()
+        client._opener.open.side_effect = [TimeoutError("poll timed out"), OSError("cancel failed")]
+        with patch("fitsviewer.interactive.time.monotonic", side_effect=[10, 10.03, 10.08]):
+            with self.assertRaises(SelectionTimeout):
+                obj.wait(timeout=.08)
+
+        poll, cancel = client._opener.open.call_args_list
+        self.assertEqual(poll.args[0].get_method(), "GET")
+        self.assertAlmostEqual(poll.kwargs["timeout"], .05)
+        self.assertEqual(cancel.args[0].get_method(), "POST")
+        self.assertEqual(json.loads(cancel.args[0].data), {"action": "cancel", "id": obj.id})
+        self.assertGreater(cancel.kwargs["timeout"], 0)
+        self.assertLessEqual(cancel.kwargs["timeout"], .5)
+
+    def test_submillisecond_remaining_budget_gets_positive_http_timeout(self):
+        client = ViewerClient("http://127.0.0.1:12345", token="fixture")
+        obj = Selection(client, snapshot(), origin=0, timeout=600, requested_hdu=1)
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=None)
+        response.read.return_value = json.dumps(snapshot("completed", [[1, 2]], revision=2)).encode()
+        client._opener = Mock()
+        client._opener.open.return_value = response
+        with patch("fitsviewer.interactive.time.monotonic", side_effect=[10, 10.0009]):
+            self.assertEqual(obj.wait(timeout=.001).points, ((1, 2),))
+        self.assertEqual(client._opener.open.call_args.kwargs["timeout"], .001)
+
+    def test_cancel_failure_preserves_original_keyboard_interrupt(self):
+        for error in (SelectionError("cancel connection failed"), KeyboardInterrupt("second interrupt")):
+            with self.subTest(error=error):
+                client, obj = selection()
+                interrupt = KeyboardInterrupt("fixture interrupt")
+                client._request.side_effect = [interrupt, error]
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    obj.wait()
+                self.assertIs(caught.exception, interrupt)
+                client._request.assert_called_with("selection", {"action": "cancel", "id": obj.id}, timeout=.5)
+
+    def test_invalid_cancel_reply_preserves_wait_timeout(self):
+        client, obj = selection()
+        obj._deadline = 0
+        client._request.return_value = snapshot(status=[])
+        with self.assertRaises(SelectionTimeout):
+            obj.wait()
+
+    def test_poll_error_before_deadline_is_preserved(self):
+        client, obj = selection()
+        error = SelectionError("poll failed before deadline")
+        client._request.side_effect = error
+        with self.assertRaises(SelectionError) as caught:
+            obj.wait()
+        self.assertIs(caught.exception, error)
+        self.assertEqual(client._request.call_count, 1)
+
+    def test_completed_cancel_reply_wins_keyboard_interrupt_race(self):
+        client, obj = selection(origin=1)
+        client._request.side_effect = [KeyboardInterrupt(), snapshot("completed", [[1, 2]], revision=2)]
+        self.assertEqual(obj.wait().points, ((2, 3),))
+        client._request.assert_called_with("selection", {"action": "cancel", "id": obj.id}, timeout=.5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

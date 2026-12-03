@@ -5,7 +5,7 @@ from pathlib import Path
 import json
 import math
 import uuid
-from fitsviewer_science import require,clean
+from fitsviewer_science import require,clean,image_wcs
 import os
 
 def display_limits(data,view):
@@ -156,6 +156,22 @@ def rotated_wcs(wcs,affine):
             return displayed[:,0].reshape(x.shape),displayed[:,1].reshape(y.shape)
     return DisplayWCS(wcs.low_level_wcs)
 
+
+def export_panel(panel,view,defaults):
+    resolved=dict(panel,view=view)
+    if 'no_error' not in resolved and 'ignore_errors' in panel:
+        resolved['no_error']=panel['ignore_errors']
+    for options in (defaults,view.get('load_options') or {}):
+        if 'no_error' not in options and 'ignore_errors' in options:
+            options=dict(options,no_error=options['ignore_errors'])
+        # A higher-priority uncertainty source replaces the saved source as a group.
+        has_source=resolved.get('no_error') or any(resolved.get(key) is not None for key in ('error_column','error_hdu'))
+        for key in ('hdu','x_column','y_column','error_column','error_hdu','error_kind','no_error','axis_unit'):
+            if has_source and key in ('error_column','error_hdu','no_error'):
+                continue
+            if key in options:resolved.setdefault(key,options[key])
+    return resolved
+
 def export(worker,params):
     require('numpy','astropy','matplotlib')
     import numpy as np
@@ -164,7 +180,6 @@ def export(worker,params):
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.font_manager import FontProperties
-    from astropy.wcs import WCS
     width=int(params.get('width',1600));height=int(params.get('height',1200));dpi=float(params.get('dpi',150));format=params.get('format','png').lower()
     if not 200<=width<=8192 or not 200<=height<=8192 or width*height>16*1024*1024 or not 36<=dpi<=1200:raise ValueError('Invalid export pixel size/DPI; maximum is 16 Mi pixels')
     if format not in ['png','jpg','jpeg','pdf','svg']:raise ValueError('Export format must be PNG, JPG, PDF or SVG')
@@ -179,9 +194,12 @@ def export(worker,params):
             figure=Figure(figsize=(width/dpi,height/dpi),dpi=dpi,layout='constrained');FigureCanvasAgg(figure)
             for index,panel in enumerate(panels):
                 if cancel and cancel.is_set():raise InterruptedError('Figure export cancelled')
+                view=panel.get('view',params.get('view',{}))
+                panel=export_panel(panel,view,params if panel is not params else {})
                 dataset=worker.dataset(panel) if os.environ.get('FITSVIEWER_CORE_BINARY') else None
                 if dataset is not None and dataset['meta'].get('spectrum'):
-                    meta=dataset['meta']['spectrum'];view=panel.get('view',params.get('view',{}));ax=figure.add_subplot(rows,columns,index+1)
+                    meta=dataset['meta']['spectrum'].copy();ax=figure.add_subplot(rows,columns,index+1)
+                    if panel.get('axis_unit') is not None:meta['x_unit']=panel['axis_unit']
                     values=dataset['values'];coordinates=dataset['x'];valid=np.isfinite(coordinates)&np.isfinite(values)
                     ax.plot(np.where(valid,coordinates,np.nan),np.where(valid,values,np.nan),color='black',linewidth=.8)
                     if dataset.get('error') is not None and panel.get('show_errors',True):
@@ -196,12 +214,13 @@ def export(worker,params):
                     for item in panel.get('annotations',[]):annotation(ax,item,font)
                     provenance.append({'path':str(panel['path']),'hdu':dataset['meta']['hdu'],'view':view,'spectrum':meta,'samples':len(values),'annotations':panel.get('annotations',[])})
                     continue
-                _,hdu,header,data=worker.image(panel,data=dataset is None)
+                image=worker.image(panel,data=dataset is None)
+                _,hdu,header,data=image
                 if dataset is not None:data=dataset['values']
-                view=panel.get('view',params.get('view',{}));cdf=None
+                cdf=None
                 if view.get('stretch','Linear').lower() in ('histogram equalization','histequ'):cdf=histogram_cdf(data,*display_limits(data,view))
                 pixels,low,high=rgba(data,view,histogram_cdf=cdf)
-                wcs=WCS(header,naxis=2).celestial;world=bool(panel.get('wcs_axes',params.get('wcs_axes',False)))
+                wcs=image_wcs(image);world=bool(panel.get('wcs_axes',params.get('wcs_axes',False)))
                 if world and not wcs.has_celestial:raise ValueError('WCS axes requested for a panel without celestial WCS')
                 ax=figure.add_subplot(rows,columns,index+1,projection=wcs if world else None)
                 display_transform=rotated_view(ax,data,view)
@@ -252,7 +271,6 @@ def export(worker,params):
 def rgb(worker,params):
     require('numpy','astropy','matplotlib','scipy')
     import numpy as np
-    from astropy.wcs import WCS
     from astropy.wcs.utils import pixel_to_skycoord,skycoord_to_pixel
     from scipy.ndimage import map_coordinates
     from matplotlib import image as mpl_image
@@ -260,10 +278,10 @@ def rgb(worker,params):
     if len(channels)!=3:raise ValueError('RGB needs exactly three channels')
     reference=worker.image(channels[0],data=True);shape=reference[3].shape
     if math.prod(shape)>16*1024*1024:raise ValueError('RGB reference grid exceeds 16 Mi pixels')
-    target=WCS(reference[2],naxis=2).celestial;output=np.zeros((*shape,3),dtype='float32');valid=np.ones(shape,dtype=bool);reprojected=[]
+    target=image_wcs(reference);output=np.zeros((*shape,3),dtype='float32');valid=np.ones(shape,dtype=bool);reprojected=[]
     for i,channel in enumerate(channels):
-        _,_,header,data=reference if i==0 else worker.image(channel,data=True)
-        source=WCS(header,naxis=2).celestial;aligned=data.shape==shape
+        image=reference if i==0 else worker.image(channel,data=True)
+        data=image[3];source=target if i==0 else image_wcs(image);aligned=data.shape==shape
         if aligned and target.has_celestial and source.has_celestial:
             points=np.array([[0,0],[shape[1]-1,0],[0,shape[0]-1],[shape[1]-1,shape[0]-1],[(shape[1]-1)/2,(shape[0]-1)/2]])
             a=pixel_to_skycoord(points[:,0],points[:,1],target);b=pixel_to_skycoord(points[:,0],points[:,1],source);aligned=bool(np.all(a.separation(b).arcsec<.001))

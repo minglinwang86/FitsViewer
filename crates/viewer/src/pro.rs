@@ -260,12 +260,37 @@ impl Workspace {
     pub fn ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,client:&Client,generation:u64,image:Option<&FitsImage>,view:&Value,multi:&mut crate::multiview::Workspace){
         let spectrum=self.spectral_lines.is_some();crate::ribbon::align_controls(ui);
             let old=self.operation.clone();
-            ui.horizontal(|ui|{ui.add_enabled_ui(!self.busy,|ui|egui::ComboBox::from_id_salt("pro_operation").width((ui.available_width()-32.).max(80.)).selected_text(OPERATIONS.iter().find(|(o,_)|*o==self.operation).map(|(_,n)|crate::i18n::t(n)).unwrap_or(&self.operation)).show_ui(ui,|ui|{for (operation,label) in OPERATIONS{
-                if (spectrum && !spectrum_operation(operation)) || (!spectrum && ["spectral_candidates","spectral_analysis"].contains(operation)){continue;}
-                ui.selectable_value(&mut self.operation,operation.to_string(),crate::i18n::t(label));
-            }}));information(ui,"operation-info",|ui|{
+            ui.horizontal(|ui|{
+                if spectrum {
+                    let heading=if self.operation=="spectral_candidates"{crate::i18n::t("Spectral lines")}
+                        else if self.operation=="spectral_analysis"{
+                            let task=self.spectral_analysis.as_ref().map_or("",|a|a.task.as_str());
+                            match task{"Fit"=>crate::i18n::t("Model fit"),"Display"=>crate::i18n::t("Display"),"Measure"=>crate::i18n::t("Measure"),"Process"=>crate::i18n::t("Process"),"Compare"=>crate::i18n::t("Compare"),_=>crate::i18n::t("Spectral analysis")}
+                        }else{OPERATIONS.iter().find(|(o,_)|*o==self.operation).map(|(_,n)|crate::i18n::t(n)).unwrap_or(&self.operation)};
+                    ui.strong(heading);
+                    ui.add_space((ui.available_width()-32.).max(0.));
+                }else{
+                    ui.add_enabled_ui(!self.busy,|ui|egui::ComboBox::from_id_salt("pro_operation").width((ui.available_width()-32.).max(80.)).selected_text(OPERATIONS.iter().find(|(o,_)|*o==self.operation).map(|(_,n)|crate::i18n::t(n)).unwrap_or(&self.operation)).show_ui(ui,|ui|{for (operation,label) in OPERATIONS{
+                        if ["spectral_candidates","spectral_analysis"].contains(operation){continue;}
+                        ui.selectable_value(&mut self.operation,operation.to_string(),crate::i18n::t(label));
+                    }}));
+                }
+                information(ui,"operation-info",|ui|{
                 ui.label(crate::i18n::t("Drag the left edge to resize; Work area restores this panel."));
                 for text in operation_hints(&self.operation){ui.label(crate::i18n::t(text));}
+                if self.operation=="spectral_analysis"{
+                    if let Some(analysis)=&self.spectral_analysis{
+                        let hints:&[&str]=match analysis.task.as_str(){
+                            "Display"=>&["Rest/velocity transform x only; flux is unchanged. Velocity uses the relativistic wavelength ratio.","SN preset wavelengths are approximate blended feature references, not velocity measurements.","Relative B_lambda shape normalized at the pivot; no absolute temperature fit, extinction or flux calibration is inferred."],
+                            "Compare"=>&["Layers: eye, order and opacity affect display only.","Display scale and offset only; flux units and resolution are not converted. No coadd."],
+                            "Process"=>&["Shift-drag selects a region. All windows and masks use original source coordinates.","Smoothing is a display preview; measurements use original samples."],
+                            "Fit"=>&["Shift-drag selects a region. All windows and masks use original source coordinates.","Baseline is fixed from continuum windows; parameters are not jointly fitted.","Initial value / lower bound / upper bound; widths and centers use source x units."],
+                            _=>&["Shift-drag selects a region. All windows and masks use original source coordinates."],
+                        };
+                        ui.separator();
+                        for text in hints{ui.label(crate::i18n::t(text));}
+                    }
+                }
                 ui.add_enabled_ui(!self.busy,|ui|{if let Ok(mut params)=serde_json::from_str::<Value>(&self.parameters){let before=params.clone();crate::pro_forms::advanced(ui,&self.operation,&mut params);if params!=before{self.parameters=params.to_string();self.result_stale=!self.result.is_null();}}});
                 egui::CollapsingHeader::new(crate::i18n::t("Advanced parameters / reproducible JSON")).id_salt("tool-json").show(ui,|ui|{
                     if ui.button(crate::i18n::t("Copy parameters")).clicked(){ctx.copy_text(self.parameters.clone());}
@@ -280,28 +305,54 @@ impl Workspace {
             ui.scope(|ui|{
                 if ["image_layers","image_flux_match"].contains(&self.operation.as_str()){
                     if let Some(mut params)=multi.image_layers_ui(ui,image,self.busy){if !view["wcs_override"].is_null(){params["reference_wcs_override"]=view["wcs_override"].clone();}self.send(ctx,client,generation,"image_flux_match",params);}
-                    if let Some(job)=&self.job{if ui.button(crate::i18n::t("Cancel")).clicked(){client.request(ctx,generation,"job_cancel",json!({"job_id":job}));}}
+                    if let Some(job)=&self.job{if crate::ui_style::danger_button(ui,true,crate::i18n::t("Cancel")).clicked(){client.request(ctx,generation,"job_cancel",json!({"job_id":job}));}}
                     if ui.button(crate::i18n::t("Copy result")).clicked(){ctx.copy_text(serde_json::to_string_pretty(&self.result).unwrap_or_default());}return;
                 }
                 if self.operation=="spectral_analysis"{
-                    let quick=if let Some(analysis)=&self.spectral_analysis{match analysis.task.as_str(){"Measure"=>Some(("▶ Measure spectrum","measure")),"Process"=>Some(("▶ Preview smoothing","smooth")),"Fit"=>Some(("▶ Fit spectrum","fit")),_=>None}}else{None};
-                    if let Some((label,action))=quick{if ui.add_enabled(!self.busy,egui::Button::new(crate::i18n::t(label))).clicked(){if let (Some(analysis),Some(lines),Some(image))=(&mut self.spectral_analysis,&self.spectral_lines,image){match analysis.request(action,image,lines){Ok(params)=>self.send(ctx,client,generation,"spectral_analysis",params),Err(error)=>self.message=error,}}}}
-                    if self.current_spectral_result() && ui.button(crate::i18n::t("Copy result")).clicked(){ctx.copy_text(serde_json::to_string_pretty(&self.result).unwrap_or_default());}
+                    let quick=if let Some(analysis)=&self.spectral_analysis{match analysis.task.as_str(){"Measure"=>Some(("Measure spectrum","measure")),"Process"=>Some(("Preview smoothing","smooth")),"Fit"=>Some(("Fit spectrum","fit")),_=>None}}else{None};
+                    let units_ready=self.spectral_lines.as_ref().is_some_and(|lines|lines.ready());
+                    let mut triggered:Option<&str>=None;
+                    if quick.is_some() || self.current_spectral_result() || self.job.is_some(){
+                        ui.horizontal_wrapped(|ui|{
+                            if let Some((label,action))=quick{
+                                let gate=if self.busy{Err(crate::i18n::t("Wait for the running PRO task"))}
+                                    else if !units_ready{Err(crate::i18n::t("Choose a wavelength unit; sample indices cannot be matched"))}
+                                    else{Ok(())};
+                                if crate::ui_style::gated_button(ui,crate::i18n::t(label),gate,true,Some(crate::icons::Icon::Play)).clicked(){triggered=Some(action);}
+                                let cont_gate=if self.busy{Err(crate::i18n::t("Wait for the running PRO task"))}
+                                    else if !units_ready{Err(crate::i18n::t("Choose a wavelength unit; sample indices cannot be matched"))}
+                                    else{Ok(())};
+                                if crate::ui_style::gated_button(ui,crate::i18n::t("Preview continuum"),cont_gate,false,None).clicked(){triggered=Some("continuum");}
+                            }
+                            if let Some(job)=&self.job{if crate::ui_style::danger_button(ui,true,crate::i18n::t("Cancel")).clicked(){client.request(ctx,generation,"job_cancel",json!({"job_id":job}));}}
+                            if self.current_spectral_result() && ui.button(crate::i18n::t("Copy result")).clicked(){ctx.copy_text(serde_json::to_string_pretty(&self.result).unwrap_or_default());}
+                        });
+                    }
+                    if let Some(action)=triggered{
+                        if let (Some(analysis),Some(lines),Some(image))=(&mut self.spectral_analysis,&self.spectral_lines,image){
+                            match analysis.request(action,image,lines){Ok(params)=>self.send(ctx,client,generation,"spectral_analysis",params),Err(error)=>self.message=error,}
+                        }
+                    }
                     let request=if let (Some(analysis),Some(lines),Some(image))=(&mut self.spectral_analysis,&mut self.spectral_lines,image){
                         analysis.ui(ui,image,lines,self.busy,multi).map(|action|analysis.request(&action,image,lines))
                     }else{None};
                     if let Some(request)=request{match request{Ok(params)=>self.send(ctx,client,generation,"spectral_analysis",params),Err(error)=>self.message=error,}}
-                    if let Some(job)=&self.job{if ui.button(crate::i18n::t("Cancel")).clicked(){client.request(ctx,generation,"job_cancel",json!({"job_id":job}));}}
                     return;
                 }
                 if self.operation=="spectral_candidates"{
-                    if ui.add_enabled(!self.busy && self.spectral_lines.as_ref().is_some_and(|lines|lines.ready()),egui::Button::new(crate::i18n::t("▶ Detect spectral candidates"))).clicked(){if let (Some(lines),Some(image))=(&self.spectral_lines,image){match lines.request(image){Ok(params)=>self.send(ctx,client,generation,"spectral_candidates",params),Err(error)=>self.message=error,}}}
+                    let ready=self.spectral_lines.as_ref().is_some_and(|lines|lines.ready());
+                    ui.horizontal_wrapped(|ui|{
+                        let gate=if self.busy{Err(crate::i18n::t("Wait for the running PRO task"))}
+                            else if !ready{Err(crate::i18n::t("Choose a wavelength unit; sample indices cannot be matched"))}
+                            else{Ok(())};
+                        if crate::ui_style::gated_button(ui,crate::i18n::t("Detect spectral candidates"),gate,true,Some(crate::icons::Icon::Play)).clicked(){if let (Some(lines),Some(image))=(&self.spectral_lines,image){match lines.request(image){Ok(params)=>self.send(ctx,client,generation,"spectral_candidates",params),Err(error)=>self.message=error,}}}
+                        if let Some(job)=&self.job{if crate::ui_style::danger_button(ui,true,crate::i18n::t("Cancel")).clicked(){client.request(ctx,generation,"job_cancel",json!({"job_id":job}));}}
+                        if ui.button(crate::i18n::t("Copy result")).clicked(){ctx.copy_text(serde_json::to_string_pretty(&self.result).unwrap_or_default());}
+                    });
                     let request=if let Some(lines)=&mut self.spectral_lines{
                         if lines.ui(ui,self.busy){image.map(|image|lines.request(image))}else{None}
                     }else{ui.label(crate::i18n::t("Open a spectrum first"));None};
                     if let Some(request)=request{match request{Ok(params)=>self.send(ctx,client,generation,"spectral_candidates",params),Err(error)=>self.message=error,}}
-                    if let Some(job)=&self.job{if ui.button(crate::i18n::t("Cancel")).clicked(){client.request(ctx,generation,"job_cancel",json!({"job_id":job}));}}
-                    if ui.button(crate::i18n::t("Copy result")).clicked(){ctx.copy_text(serde_json::to_string_pretty(&self.result).unwrap_or_default());}
                     return;
                 }
                 if self.operation=="samp"{
@@ -320,8 +371,10 @@ impl Workspace {
                 if ["detect_stars","detect_lines","trace_curve"].contains(&self.operation.as_str()) && ui.add_enabled(!self.busy,egui::Button::new(crate::i18n::t("Use visible image as detection ROI"))).clicked(){if let (Some(image),Some(bounds))=(image,view["crop"].as_array()){let mut parameters=serde_json::from_str::<Value>(&self.parameters).unwrap_or(json!({}));parameters["roi"]=json!([bounds[0].as_f64().unwrap_or(0.).floor().max(0.) as usize,bounds[1].as_f64().unwrap_or(0.).floor().max(0.) as usize,bounds[2].as_f64().unwrap_or(image.info.width as f64).ceil().min(image.info.width as f64) as usize,bounds[3].as_f64().unwrap_or(image.info.height as f64).ceil().min(image.info.height as f64) as usize]);self.parameters=parameters.to_string();self.result_stale=!self.result.is_null();self.message="Detection ROI selected; run explicitly when ready.".into();}}
                 let special=["image_layers","image_flux_match","spectral_analysis","spectral_candidates","samp"].contains(&self.operation.as_str());
                 if !special{
-                    if let Ok(params)=serde_json::from_str::<Value>(&self.parameters){if let Some(error)=crate::pro_forms::validate(&self.operation,&params){ui.weak(crate::i18n::t(error));}}
-                    if ui.add_enabled(!self.busy,egui::Button::new(crate::i18n::t(crate::pro_forms::action(&self.operation)))).clicked(){self.submit(ctx,client,generation,image,view);}
+                    let validation=serde_json::from_str::<Value>(&self.parameters).ok().and_then(|params|crate::pro_forms::validate(&self.operation,&params));
+                    if let Some(error)=validation{ui.colored_label(ui.visuals().warn_fg_color,crate::i18n::t(error));}
+                    let gate=if self.busy{Err(crate::i18n::t("Wait for the running PRO task"))}else{Ok(())};
+                    if crate::ui_style::gated_button(ui,crate::i18n::t(crate::pro_forms::action(&self.operation)),gate,true,Some(crate::icons::Icon::Play)).clicked(){self.submit(ctx,client,generation,image,view);}
                     ui.add_enabled_ui(!self.busy,|ui|{if let Ok(mut params)=serde_json::from_str::<Value>(&self.parameters){
                         let before=params.clone();
                         if self.operation=="xmatch_cds" && ui.add_enabled(!self.coordinates_table.is_null(),egui::Button::new(crate::i18n::t("Reuse identified / imported coordinates"))).clicked(){params["coordinates"]=self.coordinates_table.clone();params["catalogue"]=json!("");}
@@ -598,7 +651,7 @@ fn profile_plot(ui:&mut egui::Ui,x:&[Value],y:&[Value]){
 mod context_tests{
     use super::*;
     fn spectrum()->FitsImage{
-        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new()};
+        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new(),axis_kind:String::new()};
         FitsImage{info:fitsviewer_core::ImageInfo{path:"context-test".into(),hdu:0,width:2,height:1,bitpix:-64,bscale:1.,bzero:0.,blank:None,hdus:vec![],header:String::new(),spectrum:Some(meta)},
             pixels:fitsviewer_core::RawPixels::F64(vec![1.,2.]),spectrum:Some(fitsviewer_core::SpectrumData{x:vec![4000.,5000.],error:None})}
     }

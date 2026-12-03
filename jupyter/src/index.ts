@@ -12,7 +12,8 @@ const FACTORY = 'FitsViewer';
 
 class FitsContent extends Widget {
   readonly iframe: HTMLIFrameElement;
-  constructor(readonly context: DocumentRegistry.Context) {
+  private hdu?: number;
+  constructor(readonly context: DocumentRegistry.Context, hdu?: number) {
     super();
     this.addClass('fitsviewer-document');
     this.node.style.position = 'relative';
@@ -20,10 +21,12 @@ class FitsContent extends Widget {
     this.iframe.dataset.testid = 'fitsviewer-frame';
     Object.assign(this.iframe.style, {position: 'absolute', inset: '0', width: '100%', height: '100%', border: '0'});
     this.node.appendChild(this.iframe);
-    this.load();
+    this.load(hdu);
     context.pathChanged.connect(this.onPathChanged, this);
   }
-  private onPathChanged(): void { this.load(); }
+  private onPathChanged(): void { this.load(this.hdu); }
+  /** Reload only when the requested HDU differs from the one shown (FE-15). / 仅在 HDU 实际变化时重载。 */
+  showHdu(hdu: number): void { if (hdu !== this.hdu) { this.load(hdu); } }
   release(): void {
     // Synchronous same-origin cleanup before the iframe is detached.
     // 在 iframe 移除之前同步销毁内部渲染器。
@@ -41,6 +44,7 @@ class FitsContent extends Widget {
   load(hdu?: number): void {
     if (this.isDisposed) { return; }
     this.release();
+    this.hdu = hdu;
     const query = new URLSearchParams({path: this.context.path});
     if (hdu !== undefined) { query.set('hdu', String(hdu)); }
     this.iframe.title = `FitsViewer · ${this.context.path}`;
@@ -50,8 +54,11 @@ class FitsContent extends Widget {
 
 class FitsFactory extends ABCWidgetFactory<DocumentWidget<FitsContent>> {
   created?: (widget: DocumentWidget<FitsContent>) => void;
+  /** HDU for the widget created by the next synchronous openOrReveal call. / 下一次同步创建标签时使用的 HDU。 */
+  nextHdu?: number;
   protected createNewWidget(context: DocumentRegistry.Context): DocumentWidget<FitsContent> {
-    const content = new FitsContent(context);
+    const content = new FitsContent(context, this.nextHdu);
+    this.nextHdu = undefined;
     void context.ready.then(() => { context.model.readOnly = true; context.model.dirty = false; });
     const widget = new DocumentWidget({content, context});
     widget.title.icon = fitsviewerIcon;
@@ -81,9 +88,16 @@ const plugin: JupyterFrontEndPlugin<void> = {
       for (const widget of [...viewers]) { widget.close(); }
     });
     const settings = ServerConnection.makeSettings();
-    const response = await ServerConnection.makeRequest(URLExt.join(settings.baseUrl, 'fitsviewer-settings'), {method: 'GET'}, settings);
-    if (!response.ok && response.status !== 404) { throw new Error('FitsViewer settings could not be loaded'); }
-    const preferences = response.ok ? await response.json() as {default_viewer: boolean} : {default_viewer: true};
+    // A settings failure must not abort activation; fall back to the default viewer (FE-14).
+    // 设置接口异常或网络失败时不让扩展激活失败，回退为默认查看器。
+    let preferences: {default_viewer: boolean} = {default_viewer: true};
+    try {
+      const response = await ServerConnection.makeRequest(URLExt.join(settings.baseUrl, 'fitsviewer-settings'), {method: 'GET'}, settings);
+      if (response.ok) { preferences = await response.json() as {default_viewer: boolean}; }
+      else if (response.status !== 404) { console.warn(`FitsViewer settings could not be loaded (HTTP ${response.status}); using defaults`); }
+    } catch (error) {
+      console.warn('FitsViewer settings could not be loaded; using defaults', error);
+    }
     // Fetch only file metadata through Contents; FITS bytes go directly to Rust.
     // Contents 只读取元数据，FITS 字节直接交给 Rust 后端。
     const provider: IContentProvider = {
@@ -148,9 +162,15 @@ const plugin: JupyterFrontEndPlugin<void> = {
               }
               for (const request of data.requests.slice(-1)) {
                 if (request.seq <= after) { continue; }
-                const widget = documents.openOrReveal(request.path, FACTORY);
-                if (widget && request.hdu !== undefined && request.hdu !== null) {
-                  (widget as DocumentWidget<FitsContent>).content.load(request.hdu);
+                const hdu = request.hdu ?? undefined;
+                // New tabs load the requested HDU once; existing tabs reload only when the HDU changes.
+                // 新标签直接按 HDU 首次加载；已有标签仅在 HDU 变化时才重载。
+                factory.nextHdu = hdu;
+                let widget: Widget | undefined;
+                try { widget = documents.openOrReveal(request.path, FACTORY); }
+                finally { factory.nextHdu = undefined; }
+                if (widget && hdu !== undefined) {
+                  (widget as DocumentWidget<FitsContent>).content.showHdu(hdu);
                 }
                 after = request.seq;
               }

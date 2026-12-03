@@ -26,10 +26,10 @@ impl Selection{
         s.prompt=prompt.into();s.markers=markers;s.config_revision=params["config_revision"].as_u64().unwrap_or(0);s.revision+=1;Ok(())
     }
     pub fn state(&self)->Value{self.session.as_ref().map_or(Value::Null,|s|json!({"schema":1,"id":s.id,"revision":s.revision,"status":s.status,"points":s.points,"source":s.source,"origin":0,"coordinate_system":"image","max_points":s.max,"applied_config_revision":s.config_revision}))}
-    pub fn cancel(&mut self){self.terminal("cancelled");}
+    pub fn cancel(&mut self){self.terminal("cancelled");self.message.clear();}
     pub fn fail(&mut self){self.terminal("failed");self.message="Selection session is unavailable or already used by another page".into();}
     fn terminal(&mut self,status:&'static str){if let Some(s)=self.session.as_mut().filter(|s|s.status=="selecting"){s.status=status;s.revision+=1;}}
-    pub fn finish(&mut self){self.terminal("completed");}
+    pub fn finish(&mut self){self.terminal("completed");self.message.clear();}
     pub fn undo(&mut self){if let Some(s)=self.session.as_mut().filter(|s|s.status=="selecting" && !s.points.is_empty()){s.points.pop();s.revision+=1;}}
     pub fn clear(&mut self){if let Some(s)=self.session.as_mut().filter(|s|s.status=="selecting" && !s.points.is_empty()){s.points.clear();s.revision+=1;}}
     pub fn validate(&mut self,generation:u64,path:Option<&str>,hdu:Option<usize>,identity:Option<&str>,loading:bool){
@@ -40,14 +40,23 @@ impl Selection{
         if point.iter().all(|v|v.is_finite()) && point[0]>=0. && point[1]>=0. && point[0]<w && point[1]<h{s.points.push(point);s.revision+=1;}
     }}
     pub fn toolbar(&mut self,ctx:&egui::Context){
-        if !self.message.is_empty(){egui::TopBottomPanel::top("manual-selection-error").show(ctx,|ui|{ui.colored_label(Color32::LIGHT_RED,crate::i18n::t(&self.message));});}
+        if !self.message.is_empty(){
+            let mut dismiss=false;
+            egui::TopBottomPanel::top("manual-selection-error").show(ctx,|ui|{
+                ui.horizontal(|ui|{
+                    ui.colored_label(ui.visuals().error_fg_color,crate::i18n::t(&self.message));
+                    if crate::icons::ghost_icon_button(ui,crate::icons::Icon::Close,crate::i18n::t("Close"),20.,Some(ui.visuals().error_fg_color)).clicked(){dismiss=true;}
+                });
+            });
+            if dismiss{self.message.clear();}
+        }
         if !self.active(){return;}
         egui::TopBottomPanel::top("manual-selection").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{
             let s=self.session.as_ref().unwrap();ui.strong(crate::i18n::t("Select stars"));ui.label(format!("{} / {}",s.points.len(),s.max));
-            if ui.button(crate::i18n::t("Finish selection (Q)")).clicked(){self.finish();}
+            if crate::ui_style::primary_button(ui,crate::i18n::t("Finish selection (Q)")).clicked(){self.finish();}
             if ui.button(crate::i18n::t("Undo last point")).clicked(){self.undo();}
             if ui.button(crate::i18n::t("Clear selection")).clicked(){self.clear();}
-            if ui.button(crate::i18n::t("Cancel selection (Esc)")).clicked(){self.cancel();}
+            if crate::ui_style::danger_button(ui,true,crate::i18n::t("Cancel selection (Esc)")).clicked(){self.cancel();}
         });ui.label(crate::i18n::t("Click or X: select · Middle drag: pan · Q: finish · Backspace: undo"));if let Some(s)=&self.session{if !s.prompt.is_empty(){ui.label(&s.prompt);}}});
         if !ctx.wants_keyboard_input(){ctx.input(|input|{if input.key_pressed(egui::Key::Escape){self.cancel();}else if input.key_pressed(egui::Key::Q){self.finish();}else if input.key_pressed(egui::Key::Backspace){self.undo();}});}
     }

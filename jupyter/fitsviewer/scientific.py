@@ -12,6 +12,9 @@ import sys
 import tempfile
 from .runtime import resources,process_environment
 
+LOAD_FLAGS={'hdu':'--hdu','x_column':'--x-column','y_column':'--y-column',
+            'error_column':'--error-column','error_hdu':'--error-hdu','error_kind':'--error-kind'}
+
 def read_json(path):
     text=sys.stdin.read(1024*1024+1) if path=='-' else Path(path).read_text(encoding='utf-8-sig')
     if len(text)>1024*1024:raise ValueError('JSON input exceeds 1 MiB')
@@ -19,11 +22,37 @@ def read_json(path):
 
 def binary_json(flag,path=None,value=None):
     _,binary,_=resources();command=[str(binary),flag]
-    if path is not None:command.append(str(path))
+    if isinstance(path,tuple):command.extend(path)
+    elif path is not None:command.append(str(path))
     options={'creationflags':subprocess.CREATE_NO_WINDOW} if os.name=='nt' else {}
     result=subprocess.run(command,input=None if value is None else json.dumps(value,ensure_ascii=False).encode('utf-8'),capture_output=True,env=dict(os.environ,**process_environment()),timeout=120,**options)
     if result.returncode:raise RuntimeError(result.stderr.decode('utf-8','replace').strip() or 'FITS core operation failed')
     return json.loads(result.stdout)
+
+def inspect_dataset(path,options):
+    hdu=options.get('hdu')
+    if hdu is not None and (isinstance(hdu,bool) or not isinstance(hdu,int) or not 0<=hdu<4096):
+        raise ValueError(f'Invalid HDU {hdu!r} for {path}; expected an integer in [0, 4095]')
+    arguments=[path]
+    for key,flag in LOAD_FLAGS.items():
+        if options.get(key) is not None:arguments.extend([flag,str(options[key])])
+    if options.get('no_error',options.get('ignore_errors',False)):arguments.append('--no-error')
+    try:
+        return binary_json('--inspect-json',tuple(arguments) if len(arguments)>1 else path)
+    except RuntimeError as error:
+        if hdu is None:raise
+        raise ValueError(f'Cannot inspect requested HDU {hdu} in {path}: {error}') from error
+
+
+def validate_view(view):
+    config=binary_json('--validate-view',value=view)
+    options=view.get('load_options') or {}
+    if 'axis_unit' in options:
+        unit=options['axis_unit']
+        if unit is not None and not isinstance(unit,str):raise ValueError('Spectrum axis_unit must be a string')
+        # The core loader does not use this presentation field.
+        config.setdefault('load_options',{})['axis_unit']=unit
+    return config
 
 def worker_call(operation,params,output=None,python=None):
     root,binary,web=resources()
@@ -91,11 +120,13 @@ def validate_session(value,base=None):
         path=view.get('path')
         if not isinstance(path,str):raise ValueError('Every session view requires a file path')
         path=str((Path(base)/path if base and not Path(path).is_absolute() else Path(path)).expanduser().resolve())
-        metadata=binary_json('--inspect-json',path)
-        config=binary_json('--validate-view',value=view.get('view',{}))
+        config=validate_view(view.get('view',{}))
+        options=dict(config.get('load_options') or {})
+        if view.get('hdu') is not None:options['hdu']=view['hdu']
+        metadata=inspect_dataset(path,options)
         apertures=view.get('apertures',[])
         if not isinstance(apertures,list) or len(apertures)>64:raise ValueError('Session supports at most 64 apertures per view')
-        entry=dict(path=path,hdu=view.get('hdu',metadata['dataset']['hdu']),view=config,apertures=apertures)
+        entry=dict(path=path,hdu=metadata['dataset']['hdu'],view=config,apertures=apertures)
         if 'spectrum_overlay' in view:entry['spectrum_overlay']=validate_spectrum_overlay(view['spectrum_overlay'])
         if 'comparison_view' in view:
             comparison=view['comparison_view']
@@ -154,6 +185,12 @@ def command(arguments):
     elif name=='features':parser.add_argument('--python')
     elif name=='render':
         parser.add_argument('path');parser.add_argument('--view');parser.add_argument('--params');parser.add_argument('--output',required=True);parser.add_argument('--width',type=int,default=1600);parser.add_argument('--height',type=int,default=1200);parser.add_argument('--dpi',type=float,default=150);parser.add_argument('--python')
+        uncertainty=parser.add_mutually_exclusive_group()
+        for key,flag in LOAD_FLAGS.items():
+            target=uncertainty if key in ('error_column','error_hdu') else parser
+            target.add_argument(flag,type=str if key=='error_kind' else int)
+        uncertainty.add_argument('--no-error',action='store_true',default=None)
+        parser.add_argument('--axis-unit')
     elif name=='measure':
         parser.add_argument('path');parser.add_argument('--regions',required=True);parser.add_argument('--error-path');parser.add_argument('--hdu',type=int)
     elif name=='science':
@@ -165,11 +202,7 @@ def command(arguments):
     else:raise ValueError('Unknown headless command')
     args=parser.parse_args(arguments[1:])
     if name=='inspect':
-        if args.hdu is None:result=binary_json('--inspect-json',args.path)
-        else:
-            _,binary,_=resources();r=subprocess.run([str(binary),'--inspect-json',args.path,'--hdu',str(args.hdu)],capture_output=True,env=dict(os.environ,**process_environment()),timeout=120)
-            if r.returncode:raise RuntimeError(r.stderr.decode('utf-8','replace'))
-            result=json.loads(r.stdout)
+        result=inspect_dataset(args.path,{'hdu':args.hdu})
     elif name=='features':result=worker_call('capabilities',{},python=args.python)
     elif name=='measure':
         params=read_json(args.regions)
@@ -179,9 +212,14 @@ def command(arguments):
         if args.error_path:params['error_path']=args.error_path
         result=binary_json('--measure-json',value=params)
     elif name=='render':
-        view=read_json(args.view) if args.view else {}
-        if view:view=binary_json('--validate-view',value=view)
         params=read_json(args.params) if args.params else {}
+        view=read_json(args.view) if args.view else params.get('view',{})
+        if view:view=validate_view(view)
+        if args.no_error or args.error_column is not None or args.error_hdu is not None:
+            for key in ('no_error','ignore_errors','error_column','error_hdu'):params.pop(key,None)
+        for key in (*LOAD_FLAGS,'no_error','axis_unit'):
+            option=getattr(args,key)
+            if option is not None:params[key]=option
         params.update(path=args.path,view=view,width=args.width,height=args.height,dpi=args.dpi,format=Path(args.output).suffix.lstrip('.') or 'png')
         result=worker_call('export',params,args.output,args.python)
     elif name=='science':

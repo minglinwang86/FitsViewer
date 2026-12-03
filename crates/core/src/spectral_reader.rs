@@ -16,6 +16,33 @@ fn error(names: &[String]) -> Option<usize> {
 }
 pub(super) fn columns_match(names: &[String]) -> bool { wave(names).is_some() && flux(names).is_some() }
 
+fn axis_kind(label: &str, unit: &str) -> &'static str {
+    let label = label.trim().to_ascii_uppercase();
+    let label_kind = match label.split('-').next().unwrap_or_default() {
+        "WAVE" | "AWAV" | "WAVELENGTH" | "LAMBDA" | "LOGLAM" | "LOG_LAMBDA" => "wavelength",
+        "FREQ" | "FREQUENCY" => "frequency",
+        "VRAD" | "VOPT" | "VELO" | "ZOPT" | "BETA" | "VELOCITY" | "REDSHIFT" => "velocity",
+        "ENER" | "ENERGY" => "energy",
+        "WAVN" | "WAVENUMBER" => "wavenumber",
+        "PIXEL" | "PIXELS" | "SAMPLE" | "SAMPLES" | "INDEX" => "sample",
+        _ => "",
+    };
+    if !label_kind.is_empty() && label_kind != "wavelength" {
+        return label_kind;
+    }
+
+    let unit = unit.to_lowercase().replace([' ', '*', '^', '(', ')'], "").replace('−', "-");
+    match unit.as_str() {
+        "hz" | "khz" | "mhz" | "ghz" | "thz" | "s-1" | "1/s" | "/s" => "frequency",
+        "m/s" | "ms-1" | "km/s" | "kms-1" | "cm/s" | "cms-1" => "velocity",
+        "j" | "erg" | "ev" | "kev" | "mev" | "gev" | "tev" => "energy",
+        "m-1" | "1/m" | "/m" | "cm-1" | "1/cm" | "/cm" | "mm-1" | "1/mm" | "/mm" => "wavenumber",
+        "pixel" | "pixels" | "pix" | "sample" | "samples" => "sample",
+        "angstrom" | "angstroms" | "å" | "aa" | "nm" | "um" | "μm" | "µm" | "mm" | "cm" | "m" => "wavelength",
+        _ => label_kind,
+    }
+}
+
 pub(super) fn validate_error_options(options: LoadOptions) -> Result<(), String> {
     options.validate()?;
     if options.ignore_errors && (options.error_column.is_some() || options.error_hdu.is_some()) {
@@ -68,7 +95,9 @@ fn from_columns(mut info: ImageInfo, names: Vec<String>, units: Vec<String>, col
     let logx=["LOGLAM","LOG_LAMBDA"].contains(&normalized(&names[xcol]).as_str());
     let x=if logx { x.into_iter().map(|v|10_f64.powf(v)).collect() } else { x };
     info.width=y.len(); info.height=1; info.bitpix=-64; info.bscale=1.; info.bzero=0.; info.blank=None;
-    info.spectrum=Some(SpectrumMeta { x_label:if logx { format!("10^{}",names[xcol]) } else { names[xcol].clone() },x_unit:units.get(xcol).cloned().unwrap_or_default(),
+    let x_unit = units.get(xcol).cloned().unwrap_or_default();
+    let axis_kind = axis_kind(&names[xcol], &x_unit).into();
+    info.spectrum=Some(SpectrumMeta { x_label:if logx { format!("10^{}",names[xcol]) } else { names[xcol].clone() },x_unit,axis_kind,
         y_label:names[ycol].clone(),y_unit:units.get(ycol).cloned().unwrap_or_default(),columns:names,x_column:xcol,y_column:ycol,error_column:ecol,error_hdu:None,
         uncertainty_kind:kind.map(error_label).unwrap_or("").into(),note:if logx { "Explicit log10 coordinate column; source units retained" } else if units.get(xcol).is_some_and(|u|!u.is_empty()) && units.get(ycol).is_some_and(|u|!u.is_empty()) { "Source units retained; original samples are shown" } else { "Coordinate or flux unit unspecified; no unit is assumed" }.into() });
     Ok(FitsImage {info,pixels:RawPixels::F64(y),spectrum:Some(SpectrumData{x,error:errors})})
@@ -86,8 +115,10 @@ pub(super) fn image_axis(image: &mut FitsImage) -> Result<(),String> {
     let increment=if card(h,"CD1_1").is_some() { number(h,"CD1_1",1.)? } else { number(h,"CDELT1",1.)?*number(h,"PC1_1",1.)? };
     let log=linear && number(h,"DC-FLAG",0.)?==1.;
     let x=(0..image.info.width).map(|i| if linear { let v=reference+(i as f64+1.-pixel)*increment; if log {10_f64.powf(v)} else {v} } else {i as f64+1.}).collect();
+    let x_unit = if linear { card(h,"CUNIT1").unwrap_or_default() } else { "pixel".into() };
+    let axis_kind = if linear { axis_kind(&ctype, &x_unit) } else { "sample" }.into();
     image.info.spectrum=Some(SpectrumMeta {x_label:if linear {if ctype.is_empty(){"Coordinate".into()}else{ctype}}else{"Sample".into()},
-        x_unit:if linear {card(h,"CUNIT1").unwrap_or_default()}else{"pixel".into()},y_label:"Flux".into(),y_unit:card(h,"BUNIT").filter(|value|!value.trim().is_empty()).or_else(||card(h,"FLXUNITS")).unwrap_or_default(),
+        x_unit,axis_kind,y_label:"Flux".into(),y_unit:card(h,"BUNIT").filter(|value|!value.trim().is_empty()).or_else(||card(h,"FLXUNITS")).unwrap_or_default(),
         columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),
         note:if !linear {"No supported wavelength solution; showing sample indices"} else if log {"Legacy DC-FLAG=1 log10 dispersion"} else {"Linear spectral coordinates; original flux scaling preserved"}.into()});
     image.spectrum=Some(SpectrumData{x,error:None});

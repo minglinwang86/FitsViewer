@@ -93,7 +93,7 @@ fn image_task_tabs(ui:&mut egui::Ui,active:&mut String,pro:bool)->(bool,bool,ser
 mod compact_spectrum_tests{
     use super::*;
     fn app(pro:bool)->FitsApp{
-        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec!["wave".into(),"flux".into()],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:"Source units retained".into()};
+        let meta=fitsviewer_core::SpectrumMeta{x_label:"Wavelength".into(),x_unit:"Angstrom".into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec!["wave".into(),"flux".into()],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:"Source units retained".into(),axis_kind:String::new()};
         let image=fitsviewer_core::FitsImage{info:fitsviewer_core::ImageInfo{path:"spec-0751-52251-0160.fits".into(),hdu:1,width:2,height:1,bitpix:-64,bscale:1.,bzero:0.,blank:None,hdus:vec![],header:String::new(),spectrum:Some(meta)},pixels:fitsviewer_core::RawPixels::F64(vec![1.,2.]),spectrum:Some(fitsviewer_core::SpectrumData{x:vec![4000.,5000.],error:None})};
         let mut app=FitsApp::from_image(image);app.tools.prefs=crate::controls::Preferences::default();
         if pro{
@@ -338,12 +338,25 @@ impl FitsApp {
                 }
                 ui.menu_button("…", |ui| {
                     ui.set_max_width(430.);ui.strong(t("Help"));
-                    ui.label(t(if spectrum{"Wheel: zoom · Drag: pan"}else{"Wheel: zoom · Left/middle drag: pan · Right drag: B/C · R: reset · 1–8: stretch · Z: zscale · F: fit"}));
+                    if spectrum{ui.label(t("Wheel: zoom · Drag: pan"));}else{
+                        // Key | Action table; R only resets brightness/contrast, never zoom or rotation.
+                        // 两列“键 | 作用”表；R 仅重置亮度/对比度，不重置缩放与旋转。
+                        egui::Grid::new("ribbon-shortcut-table").num_columns(2).striped(true).spacing(egui::vec2(12.,3.)).show(ui,|ui|{
+                            ui.strong(t("Key"));ui.strong(t("Action"));ui.end_row();
+                            for (key,action) in [("Wheel","Zoom"),("Left/middle drag","Pan"),("Right drag","Brightness / contrast"),
+                                ("R","Reset brightness/contrast only (not zoom or rotation)"),("1–8","Stretch"),("Z","ZScale"),("F","Fit"),("I","Invert"),
+                                ("+ / -","Zoom in / out"),("PageUp / PageDown","Previous / next HDU")]{
+                                // Bare symbol keys stay literal; spoken input names are translated.
+                                let key=if key.chars().any(char::is_lowercase){t(key)}else{key};
+                                ui.label(egui::RichText::new(key).monospace());ui.label(t(action));ui.end_row();
+                            }
+                        });
+                    }
                     ui.label(t("Ctrl+O: browse · Paste a path and press Enter to open"));
                     ui.label(t("Choose a tab to expand; double-click a tab to collapse."));
                 }).response.on_hover_text(t("Help"));
-                let label = if self.tools.prefs.ribbon_collapsed { "+" } else { "−" };
-                if ui.button(label).on_hover_text(t(if self.tools.prefs.ribbon_collapsed {"Expand ribbon"} else {"Collapse ribbon"})).clicked() {
+                let collapse_icon = if self.tools.prefs.ribbon_collapsed { crate::icons::Icon::Expand } else { crate::icons::Icon::Fold };
+                if crate::icons::icon_button(ui, collapse_icon, t(if self.tools.prefs.ribbon_collapsed {"Expand ribbon"} else {"Collapse ribbon"})).clicked() {
                     self.tools.prefs.ribbon_collapsed = !self.tools.prefs.ribbon_collapsed;
                 }
                 ui.separator();self.ribbon_hdu(ui,ctx);
@@ -410,6 +423,7 @@ impl FitsApp {
             (egui::TextStyle::Body.resolve(ui.style()),egui::TextStyle::Button.resolve(ui.style())),
             (spacing.interact_size,spacing.button_padding,spacing.item_spacing),
             (self.stretch.name(),self.tools.prefs.render.stretch_exponent.to_bits(),format!("{:.0}%",self.zoom*ctx.pixels_per_point()*100.),comparison),
+            (self.regions.apertures.len(),self.regions.selected,self.wcs_badge()),
             ["Auto display","Display parameters","Pan","Circle","Aperture photometry","Gaia coordinate recognition / calibration","Compare"].map(t)));
         let id=egui::Id::new("ribbon-basic-task-height");
         if let Some(value)=ctx.data(|data|data.get_temp::<Measured>(id)).filter(|v|v.key==key){return value.height;}
@@ -502,54 +516,81 @@ impl FitsApp {
 
     fn ribbon_file(&mut self, ui: &mut egui::Ui, ctx: &egui::Context)->egui::Rect {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("FitsViewer").size(16.).strong().color(Color32::from_rgb(100, 210, 225)));
+            ui.spacing_mut().item_spacing.x = ui.spacing().item_spacing.x.min(6.);
+            let colors=crate::ui_style::colors(ctx);
+            ui.label(egui::RichText::new("FitsViewer").size(15.).strong().color(colors.brand));
             #[cfg(not(target_arch = "wasm32"))]
             if ui.add_enabled(!self.loading && self.file_picker.is_some(), egui::Button::new(t("Browse…"))).clicked() { self.browse(ctx); }
             let font=egui::TextStyle::Body.resolve(ui.style());let color=ui.visuals().text_color();
             let measure=|text:&str|ui.fonts(|fonts|fonts.layout_no_wrap(text.into(),font.clone(),color).size().x);
             let button_width=|label:&str|(measure(t(label))+ui.spacing().button_padding.x*2.).max(ui.spacing().interact_size.x);
             let gap=ui.spacing().item_spacing.x;let open_width=button_width("Open");
+            let icon_w=ui.spacing().interact_size.y;
             #[cfg(target_arch="wasm32")]
             let window_width=button_width("↗");
-            let destination_width=button_width(self.open_destination().label());
-            let mut reserved=destination_width+gap+open_width+button_width("Header")+button_width("Settings")+button_width("Exit all")+gap*4.;
+            let dest_extra=ui.spacing().icon_width+ui.spacing().icon_spacing;
+            let mut fixed_without_dest=gap+open_width+button_width("Header")+button_width("Settings")+icon_w+gap*5.;
             #[cfg(feature="pro")]
-            if self.tools.prefs.mode=="PRO"{reserved+=button_width("Work area")+gap;}
+            if self.tools.prefs.mode=="PRO"{fixed_without_dest+=button_width("Work area")+gap;}
             #[cfg(not(target_arch="wasm32"))]
-            {reserved+=button_width("Close image")+gap;}
+            {fixed_without_dest+=button_width("Close image")+gap;}
             #[cfg(target_arch="wasm32")]
-            {reserved+=window_width+gap;}
-            if self.loading{reserved+=ui.spacing().interact_size.y+gap;}
+            {fixed_without_dest+=window_width+gap;}
+            if self.loading{fixed_without_dest+=ui.spacing().interact_size.y+icon_w+gap*2.;}
+            let work_area_w=if cfg!(feature="pro") && self.tools.prefs.mode=="PRO"{button_width("Work area")+gap}else{0.};
+            let actions_through_work=open_width+button_width("Header")+button_width("Settings")+work_area_w+gap*5.;
+            let max_dest=(ui.available_width()-32.-actions_through_work-6.).max(56.);
+            let full_dest=button_width(self.open_destination().label())+dest_extra;
+            let destination_width=full_dest.min(max_dest);
+            let reserved=destination_width+fixed_without_dest;
             // File actions keep their width; the path gives up space first.
             // 文件操作保持可达，宽度不足时优先压缩路径显示，不修改完整字符串。
             let maximum=(ui.available_width()-reserved).max(32.);
             let centered=(ui.max_rect().center().x-open_width/2.-ui.cursor().left()-gap).max(32.);
-            let width=(measure(&self.path)+8.).max(centered).min(maximum);
-            let response=if self.path.starts_with("local://"){
+            let width=(measure(&self.path_input)+8.).max(centered).min(maximum);
+            let uncommitted=!self.path.is_empty() && self.path_input!=self.path;
+            let response=if self.path.starts_with("local://") && self.path_input==self.path{
                 let mut name=self.path.rsplit('/').next().unwrap_or("").to_string();ui.add_sized([width,ui.spacing().interact_size.y],egui::TextEdit::singleline(&mut name).interactive(false))
-            }else{path_field(ui,&mut self.path,width)};
+            }else{
+                let resp=path_field(ui,&mut self.path_input,width);
+                if uncommitted && !resp.has_focus(){
+                    ui.painter().rect_stroke(resp.rect,3.,egui::Stroke::new(1.,ui.visuals().warn_fg_color),egui::StrokeKind::Inside);
+                }
+                if resp.has_focus() && ui.input(|i|i.key_pressed(egui::Key::Escape)){self.path_input=self.path.clone();}
+                if uncommitted{resp.on_hover_text(t("Uncommitted path; press Enter to open or Esc to revert"))}else{resp}
+            };
             if ui.add_enabled(!self.loading, egui::Button::new(t("Open")).min_size(Vec2::new(open_width,0.))).clicked()
-                || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) { let path=self.path.clone();if let Err(error)=self.open_path(ctx,path,fitsviewer_core::LoadOptions::default(),None){self.error=error;} }
+                || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) { let path=self.path_input.clone();if let Err(error)=self.open_path(ctx,path,fitsviewer_core::LoadOptions::default(),None){self.error=error;} }
             let mut target=self.open_destination();
-            ui.add_enabled_ui(!self.single_source,|ui|{egui::ComboBox::from_id_salt("open-destination").width(destination_width).selected_text(t(target.label())).show_ui(ui,|ui|{
+            ui.add_enabled_ui(!self.single_source,|ui|{ui.set_max_width(destination_width);egui::ComboBox::from_id_salt("open-destination").width(destination_width).truncate().selected_text(t(target.label())).show_ui(ui,|ui|{
                 for choice in [crate::document_tabs::Destination::Tab,crate::document_tabs::Destination::Replace]{ui.selectable_value(&mut target,choice,t(choice.label()));}
                 #[cfg(feature="pro")] if self.tools.prefs.mode=="PRO"{ui.selectable_value(&mut target,crate::document_tabs::Destination::Layer,t("Open in new layer"));}
             }).response.on_hover_text(t("Files opened here use this destination; the Jupyter file browser keeps its own tabs.")).on_disabled_hover_text(t("Remote viewing is limited to its current authorized source."));});
             if target!=self.open_destination(){if cfg!(feature="pro") && self.tools.prefs.mode=="PRO"{self.tools.prefs.pro_open_destination=target;}else{self.tools.prefs.minimal_open_destination=target;}let _=crate::controls::save(&self.tools.prefs);}
-            if ui.button(t("Header")).clicked() { self.header_open = !self.header_open; }
-            if ui.selectable_label(self.tools.settings_open,t("Settings")).clicked(){self.tools.settings_open=!self.tools.settings_open;}
+            if crate::ui_style::ghost_toggle(ui,self.header_open,t("Header")).clicked() { self.header_open = !self.header_open; }
+            if crate::ui_style::ghost_toggle(ui,self.tools.settings_open,t("Settings")).clicked(){self.tools.settings_open=!self.tools.settings_open;}
             #[cfg(feature="pro")]
             if self.tools.prefs.mode=="PRO"{
                 let spectrum=self.image.as_ref().is_some_and(|image|image.spectrum.is_some());
                 let visible=!self.tools.prefs.pro_collapsed(spectrum);
-                if ui.selectable_label(visible,t("Work area")).on_hover_text(t(if visible{"Hide work area"}else{"Show work area"})).clicked(){self.tools.prefs.set_pro_collapsed(spectrum,visible);}
+                if crate::ui_style::ghost_toggle(ui,visible,t("Work area")).on_hover_text(t(if visible{"Hide work area"}else{"Show work area"})).clicked(){self.tools.prefs.set_pro_collapsed(spectrum,visible);}
             }
             #[cfg(not(target_arch = "wasm32"))]
             if ui.add_enabled(!self.loading && self.image.is_some(), egui::Button::new(t("Close image"))).clicked() {
                 let _ = self.command(ctx, serde_json::json!({"operation":"close"}));
             }
-            if ui.button(t("Exit all")).on_hover_text(t("Exit all FitsViewer windows")).clicked(){self.exit_all_windows(ctx);}
-            if self.loading { ui.spinner(); }
+            let exit_btn=crate::icons::icon_button_sized(ui,crate::icons::Icon::Power,t("Exit all"),icon_w);
+            egui::Popup::menu(&exit_btn).style(crate::ui_style::menu_style).show(|ui|{
+                ui.set_min_width(180.);
+                ui.colored_label(ui.visuals().warn_fg_color,t("Exit all FitsViewer windows"));
+                if crate::ui_style::danger_button(ui,true,t("Exit all")).clicked(){ui.close();self.exit_all_windows(ctx);}
+            });
+            if self.loading {
+                ui.spinner();
+                if crate::icons::ghost_icon_button(ui,crate::icons::Icon::Close,t("Cancel loading"),icon_w,Some(ui.visuals().error_fg_color)).clicked(){
+                    self.cancel_loading(ctx);
+                }
+            }
             #[cfg(target_arch="wasm32")]
             {
                 ui.add_space((ui.available_width()-window_width).max(0.));
@@ -572,29 +613,20 @@ impl FitsApp {
                         if ui.add_enabled(hdu.viewable && !self.loading, egui::Button::new(format!("{} · {}", hdu.index, hdu.name))).clicked() { chosen = Some(hdu.index); }
                     } }
                 });
-            if let Some(hdu) = chosen { self.request(ctx, Some(hdu)); }
+            if let Some(hdu) = chosen { self.reload_current(ctx, Some(hdu)); }
             if self.image.as_ref().is_some_and(|image|image.spectrum.is_none()){crate::image_display::scale_controls(ui,&mut self.tools.prefs,self.wcs_result.as_ref(),self.rotation_deg);}
     }
     fn ribbon_inspect(&mut self,ui:&mut egui::Ui){
-        if ribbon_tool(ui.selectable_label(self.tools.histogram_open,t("Histogram")),"Histogram").clicked(){self.tools.histogram_open=!self.tools.histogram_open;}
+        if ribbon_tool(crate::ui_style::ghost_toggle(ui,self.tools.histogram_open,t("Histogram")),"Histogram").clicked(){self.tools.histogram_open=!self.tools.histogram_open;}
         ui.checkbox(&mut self.tools.prefs.colorbar,t("Colorbar"));
     }
     fn ribbon_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.image.as_ref().is_some_and(|image| image.spectrum.is_some()) {
-            self.spectrum_toolbar(ui, ctx);
-            #[cfg(feature="pro")]
-            if self.tools.prefs.mode=="PRO"{
-                ui.separator();
-                if ui.button(t("Spectral reference lines")).clicked(){self.tools.prefs.set_pro_collapsed(true,false);if let Some(pro)=&mut self.pro{pro.select("spectral_candidates");}}
-            }
-            return;
-        }
         let exponent = matches!(self.stretch, Stretch::Log | Stretch::Power);
         if ribbon_tool(ui.add_enabled(self.image.is_some() && self.stats.finite>0,egui::Button::new(t("Auto display"))).on_hover_text(t("Automatic sampled limits and stretch; reset brightness/contrast. Display only.")),"Auto display").clicked(){self.action("Auto display",ctx);}
         let old = self.limits;
         egui::ComboBox::from_id_salt("limits").selected_text(t(self.limits.name())).width(90.).show_ui(ui, |ui| {
             for value in Limits::ALL { ui.selectable_value(&mut self.limits, value, t(value.name())); }
-        }).response.on_hover_text(t("Limits"));
+        }).response.on_hover_text(format!("{} · {} (Z)",t("Limits"),t("ZScale")));
         if old != self.limits { (self.low, self.high) = self.stats.bounds(self.limits); self.dirty = true; }
         let old = self.stretch;
         egui::ComboBox::from_id_salt("stretch").selected_text(t(self.stretch.name())).width(105.).show_ui(ui, |ui| {
@@ -607,8 +639,13 @@ impl FitsApp {
         }
         ribbon_tool(ui.menu_button(t("Display parameters"), |ui| { self.ribbon_display_parameters(ui); }).response,"Display parameters");
         ui.separator();
-        for (label, action) in [("−", "Zoom -"), ("+", "Zoom +"), ("Fit", "Fit"), ("1:1", "1:1")] {
-            if ribbon_tool(ui.button(t(label)),label).clicked() { self.action(action, ctx); }
+        let zoom_size=ui.spacing().interact_size.y;
+        if ribbon_tool(crate::icons::icon_button_sized(ui,crate::icons::Icon::Minus,&format!("{} (-)",t("Zoom -")),zoom_size),"Zoom -").clicked(){self.action("Zoom -",ctx);}
+        if ribbon_tool(crate::icons::icon_button_sized(ui,crate::icons::Icon::Plus,&format!("{} (+)",t("Zoom +")),zoom_size),"Zoom +").clicked(){self.action("Zoom +",ctx);}
+        for (label, action, key) in [("Fit", "Fit", Some("F")), ("1:1", "1:1", None)] {
+            let response=ui.button(t(label));
+            let response=match key{Some(key)=>response.on_hover_text(format!("{} ({key})",t(label))),None=>response};
+            if ribbon_tool(response,label).clicked() { self.action(action, ctx); }
         }
         ui.label(format!("{:.0}%", self.zoom * ctx.pixels_per_point() * 100.));
         #[cfg(feature="pro")]
@@ -630,8 +667,14 @@ impl FitsApp {
             ui.label(t("Contrast"));
             self.dirty |= ui.add(egui::DragValue::new(&mut self.tone.contrast).speed(0.01).range(0.05..=20.).fixed_decimals(3)).changed(); ui.end_row();
         });
-        self.dirty |= ui.checkbox(&mut self.invert, t("Invert")).changed();
-        if ui.button(t("Reset B/C")).clicked() { self.tone = DisplayTone::default(); self.dirty = true; }
+        self.dirty |= ui.checkbox(&mut self.invert, t("Invert")).on_hover_text(format!("{} (I)",t("Invert"))).changed();
+        if ui.button(t("Reset B/C")).on_hover_text(format!("{} (R)",t("Reset brightness/contrast only (not zoom or rotation)"))).clicked() { self.tone = DisplayTone::default(); self.dirty = true; }
+        // Mini histogram shares the main histogram state and Low / High limits.
+        // 迷你直方图复用主直方图状态，与 Low / High 联动。
+        if self.image.as_ref().is_some_and(|image|image.spectrum.is_none()){
+            ui.separator();ui.set_min_width(240.);
+            self.tools.histogram_ui(ui,self.image.as_deref(),self.low,self.high);
+        }
     }
 
     fn ribbon_measure(&mut self, ui: &mut egui::Ui) {
@@ -642,6 +685,19 @@ impl FitsApp {
         crate::controls::information(ui,"ribbon-aperture-help",|ui|{
             ui.label(t("Circle: click a center. Drag an aperture to move it. Middle drag: pan. Displayed coordinates are one-based."));
         });
+        let count=self.regions.apertures.len();
+        if count>0{
+            // Same height as other controls, so the measured task row stays stable.
+            // 与其他控件同高，任务行稳定高度不变；无孔径时不显示。
+            let size=ui.spacing().interact_size.y;let current=self.regions.selected.filter(|&i|i<count);
+            if crate::icons::icon_button_sized(ui,crate::icons::Icon::Up,t("Previous aperture"),size).clicked(){
+                let _=self.regions.select_aperture(current.map_or(count-1,|i|(i+count-1)%count));
+            }
+            if crate::icons::icon_button_sized(ui,crate::icons::Icon::Down,t("Next aperture"),size).clicked(){
+                let _=self.regions.select_aperture(current.map_or(0,|i|(i+1)%count));
+            }
+            ui.weak(format!("{}/{count}",current.map_or_else(||"–".to_string(),|i|(i+1).to_string())));
+        }
     }
 
     fn ribbon_coordinates(&mut self, ui: &mut egui::Ui) {
@@ -650,6 +706,26 @@ impl FitsApp {
         crate::controls::information(ui,"ribbon-coordinate-help",|ui|{
             ui.label(t("Open coordinate settings to inspect WCS or configure Gaia calibration."));
         });
+        if let Some(status)=self.wcs_badge(){
+            let j2000=self.wcs_text.strip_prefix("FK5 J2000 ").map(str::trim).filter(|text|!text.is_empty());
+            let text=egui::RichText::new(t(status)).small().strong();
+            let text=if status=="No WCS"{text.weak()}else{text};
+            let response=ui.add(egui::Label::new(text).sense(egui::Sense::click()));
+            let response=match j2000{
+                Some(j2000)=>response.on_hover_text(format!("{}\nFK5 J2000 {j2000}",t("Click to copy J2000"))),
+                None=>response.on_hover_text(t("No J2000 coordinate available yet")),
+            };
+            if response.clicked(){if let Some(j2000)=j2000{ui.ctx().copy_text(j2000.to_string());}}
+        }
+    }
+
+    /// Compact WCS status for two-dimensional images only; None keeps the empty ribbon unchanged.
+    /// 仅二维图像显示 WCS 状态；无图像时返回 None，保持空工具栏高度不变。
+    fn wcs_badge(&self)->Option<&'static str>{
+        let image=self.image.as_ref().filter(|image|image.spectrum.is_none())?;
+        Some(if self.coordinates.header().is_some(){"Gaia WCS"}
+            else if !self.wcs_disabled && (self.wcs_result.is_some() || (image.info.header.contains("CTYPE1") && image.info.header.contains("CTYPE2"))){"FITS WCS"}
+            else{"No WCS"})
     }
 
     #[cfg(feature="pro")]

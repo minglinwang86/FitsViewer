@@ -16,6 +16,7 @@ mod spectral_analysis;
 #[cfg(feature="pro")]
 mod image_layers;
 mod controls;
+mod icons;
 mod ui_style;
 mod window_layout;
 mod ribbon;
@@ -81,6 +82,9 @@ pub struct FitsApp {
     texture: Option<egui::TextureHandle>,
     remote: Option<remote_image::RemoteImage>,
     path: String,
+    path_input: String,
+    initial_request_pending: bool,
+    overlay_controls_rect: Option<Rect>,
     api: Option<String>,
     local_images:Option<ImageBridge>,
     pending_load_options:Option<LoadOptions>,
@@ -167,6 +171,9 @@ impl FitsApp {
             stats: Statistics::default(),
             texture: None,
             remote: None,
+            initial_request_pending: !path.trim().is_empty(),
+            path_input: path.clone(),
+            overlay_controls_rect: None,
             path,
             science:science_client::Client::new(api.clone(),token.clone()),
             api,
@@ -273,9 +280,10 @@ impl FitsApp {
         if !["Minimal","PRO"].contains(&mode){return Err("Unknown session mode".into());}
         #[cfg(not(feature="pro"))] if mode!="Minimal" || views.len()!=1 || views[0]["view"]["annotations"].as_array().is_some_and(|v|!v.is_empty()){return Err("PRO is not included in this Mini build".into());}
         #[cfg(not(feature="pro"))] for entry in views {if let Some(apertures)=entry["apertures"].as_array(){for aperture in apertures{mini_aperture(aperture)?;}}}
-        self.tools.prefs.mode=mode.into();self.path=views[selected]["path"].as_str().unwrap().into();self.requested_hdu=views[selected]["hdu"].as_u64().map(|v|v as usize);
+        self.tools.prefs.mode=mode.into();self.path=views[selected]["path"].as_str().unwrap().into();self.path_input=self.path.clone();self.requested_hdu=views[selected]["hdu"].as_u64().map(|v|v as usize);
         self.pending_view=Some(serde_json::json!({"view":views[selected]["view"],"apertures":views[selected].get("apertures").cloned().unwrap_or(serde_json::json!([]))}));self.saved_multi=value;
         if let Some(image)=self.image.take().filter(|image|image.info.path==self.path && self.requested_hdu==Some(image.info.hdu)){self.accept_shared(image);}
+        self.initial_request_pending=self.image.is_none() && !self.path.trim().is_empty();
         Ok(self)
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -345,6 +353,8 @@ impl FitsApp {
         self.stats = Statistics::new(&image);
         (self.low, self.high) = self.stats.bounds(self.limits);
         self.path = image.info.path.clone();
+        self.path_input = self.path.clone();
+        self.initial_request_pending = false;
         self.dirty = image.spectrum.is_none();
         if let Some(meta)=&image.info.spectrum{
             self.load_options.x_column=(!meta.columns.is_empty()).then_some(meta.x_column);self.load_options.y_column=(!meta.columns.is_empty()).then_some(meta.y_column);
@@ -379,10 +389,18 @@ if let Some(pro)=&mut self.pro{pro.annotations=snapshot["view"]["annotations"].a
         self.restore_document();
         self.cache_current();
     }
+    pub(crate) fn reload_current(&mut self, ctx: &egui::Context, hdu: Option<usize>) {
+        if let Some(current) = self.image.as_ref().map(|image| image.info.path.clone()) {
+            self.path = current;
+            self.path_input = self.path.clone();
+            self.request(ctx, hdu);
+        }
+    }
     fn request(&mut self, ctx: &egui::Context, hdu: Option<usize>) {
         if self.path.trim().is_empty() {
             return;
         }
+        self.initial_request_pending = false;
         self.selection.cancel();
         self.cancel_image_load();
         let preserve=self.path.clone();self.abandon_document(ctx,Some(&preserve));
@@ -451,72 +469,76 @@ if let Some(pro)=&mut self.pro{pro.annotations=snapshot["view"]["annotations"].a
             return;
         }
         if self.image.as_ref().is_some_and(|image| image.spectrum.is_some()) {
-            ctx.input(|i| {if i.key_pressed(egui::Key::F) {self.plot.fit=true;}});
+            ctx.input(|i| {if i.modifiers.is_none() && i.key_pressed(egui::Key::F) {self.plot.fit=true;}});
             return;
         }
         ctx.input(|i| {
-            for (key, stretch) in [
-                (egui::Key::Num1, Stretch::Linear),
-                (egui::Key::Num2, Stretch::Log),
-                (egui::Key::Num3, Stretch::Sqrt),
-                (egui::Key::Num4, Stretch::Asinh),
-                (egui::Key::Num5, Stretch::Power),
-                (egui::Key::Num6, Stretch::Squared),
-                (egui::Key::Num7, Stretch::Sinh),
-                (egui::Key::Num8, Stretch::HistogramEqualization),
-            ] {
-                if i.key_pressed(key) {
-                    self.stretch = stretch;
+            let bare = i.modifiers.is_none();
+            let zoom_plus_ok = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command;
+            if bare {
+                for (key, stretch) in [
+                    (egui::Key::Num1, Stretch::Linear),
+                    (egui::Key::Num2, Stretch::Log),
+                    (egui::Key::Num3, Stretch::Sqrt),
+                    (egui::Key::Num4, Stretch::Asinh),
+                    (egui::Key::Num5, Stretch::Power),
+                    (egui::Key::Num6, Stretch::Squared),
+                    (egui::Key::Num7, Stretch::Sinh),
+                    (egui::Key::Num8, Stretch::HistogramEqualization),
+                ] {
+                    if i.key_pressed(key) {
+                        self.stretch = stretch;
+                        self.dirty = true;
+                    }
+                }
+                if i.key_pressed(egui::Key::F) {
+                    self.auto_fit = true;
+                    self.pan = Vec2::ZERO;
+                }
+                if i.key_pressed(egui::Key::Z) {
+                    self.limits = Limits::ZScale;
+                    (self.low, self.high) = self.stats.bounds(self.limits);
                     self.dirty = true;
                 }
+                if i.key_pressed(egui::Key::Minus) {
+                    self.zoom /= 1.25;
+                    self.pan /= 1.25;
+                    self.auto_fit = false;
+                }
+                if i.key_pressed(egui::Key::I) {
+                    self.invert = !self.invert;
+                    self.dirty = true;
+                }
+                if i.key_pressed(egui::Key::R) {
+                    self.tone = DisplayTone::default();
+                    self.dirty = true;
+                }
+                if i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::PageUp) {
+                    let chosen = self.image.as_ref().and_then(|image| {
+                        let valid: Vec<usize> = image
+                            .info
+                            .hdus
+                            .iter()
+                            .filter(|h| h.viewable)
+                            .map(|h| h.index)
+                            .collect();
+                        let position = valid.iter().position(|&h| h == image.info.hdu)?;
+                        let next = if i.key_pressed(egui::Key::PageDown) {
+                            (position + 1) % valid.len()
+                        } else {
+                            (position + valid.len() - 1) % valid.len()
+                        };
+                        Some(valid[next])
+                    });
+                    if let Some(hdu) = chosen {
+                        self.reload_current(ctx, Some(hdu));
+                    }
+                }
             }
-            if i.key_pressed(egui::Key::F) {
-                self.auto_fit = true;
-                self.pan = Vec2::ZERO;
-            }
-            if i.key_pressed(egui::Key::Z) {
-                self.limits = Limits::ZScale;
-                (self.low, self.high) = self.stats.bounds(self.limits);
-                self.dirty = true;
-            }
-            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+            if zoom_plus_ok && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)) {
                 self.zoom *= 1.25;
                 self.pan *= 1.25;
                 self.auto_fit = false;
-            }
-            if i.key_pressed(egui::Key::Minus) {
-                self.zoom /= 1.25;
-                self.pan /= 1.25;
-                self.auto_fit = false;
-            }
-            if i.key_pressed(egui::Key::I) {
-                self.invert = !self.invert;
-                self.dirty = true;
-            }
-            if i.key_pressed(egui::Key::R) {
-                self.tone = DisplayTone::default();
-                self.dirty = true;
-            }
-            if i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::PageUp) {
-                let chosen = self.image.as_ref().and_then(|image| {
-                    let valid: Vec<usize> = image
-                        .info
-                        .hdus
-                        .iter()
-                        .filter(|h| h.viewable)
-                        .map(|h| h.index)
-                        .collect();
-                    let position = valid.iter().position(|&h| h == image.info.hdu)?;
-                    let next = if i.key_pressed(egui::Key::PageDown) {
-                        (position + 1) % valid.len()
-                    } else {
-                        (position + valid.len() - 1) % valid.len()
-                    };
-                    Some(valid[next])
-                });
-                if let Some(hdu) = chosen {
-                    self.request(ctx, Some(hdu));
-                }
             }
         });
     }
@@ -666,7 +688,7 @@ if let Some(pro)=&mut self.pro {pro.reply(reply);}
         let mut windows=std::mem::take(&mut self.popup_windows);
         windows.show(ctx,window_layout::Key::Settings,crate::i18n::t("Settings"),&mut open,egui::vec2(480.,580.),|ui|{
             egui::CollapsingHeader::new(crate::i18n::t("Scientific Python environment")).id_salt("settings-environment").default_open(true).show(ui,|ui|self.environment.ui(ui,ctx,&self.science,self.generation));
-            ui.separator();ui.strong(crate::i18n::t("Image display / interface"));self.tools.settings_ui(ui,ctx,self.stats.max);
+            ui.separator();self.tools.settings_ui(ui,ctx,self.stats.max);
         });
         self.popup_windows=windows;self.tools.settings_open=open;
     }
@@ -769,7 +791,7 @@ if let Some(pro)=&mut self.pro {pro.reply(reply);}
                 if self.loading{return Err("Wait for the current file load before applying a session".into());}
                 let replacement=Self::new(String::new(),self.api.clone(),self.token.clone(),None).with_session(params.clone())?;
                 self.coordinates.cancel(ctx,&self.science,self.generation);self.science.request(ctx,self.generation,"release_pro",json!({}));
-                self.path=replacement.path;self.requested_hdu=replacement.requested_hdu;self.pending_view=replacement.pending_view;self.saved_multi=replacement.saved_multi;
+                self.path=replacement.path;self.path_input=self.path.clone();self.requested_hdu=replacement.requested_hdu;self.pending_view=replacement.pending_view;self.saved_multi=replacement.saved_multi;
                 self.tools.prefs.mode=replacement.tools.prefs.mode;#[cfg(feature="pro")] {self.pro=None;self.multi=None;self.pro_dock=None;}self.image=None;self.texture=None;self.remote=None;self.first_frame=false;self.generation+=1;
                 self.request(ctx,self.requested_hdu);
             },
@@ -987,7 +1009,7 @@ if let Some(multi)=&mut self.multi{multi.invalidate_wcs();}
         ui.horizontal(|ui|{ui.label(crate::i18n::t("Uncertainty type"));egui::ComboBox::from_id_salt("spectrum-error-kind").selected_text(next.error_kind.as_str()).show_ui(ui,|ui|{for kind in [ErrorKind::Auto,ErrorKind::Sigma,ErrorKind::Variance,ErrorKind::Ivar]{ui.selectable_value(&mut next.error_kind,kind,kind.as_str());}});});
         if previous!=next.error_kind && (next.error_column.is_some() || next.error_hdu.is_some()){reload=true;}
         self.load_options=next;
-        if reload{self.request(ctx,self.image.as_ref().map(|image|image.info.hdu));}
+        if reload{self.reload_current(ctx,self.image.as_ref().map(|image|image.info.hdu));}
         ui.add(egui::Label::new(&meta.note).wrap());
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1062,7 +1084,8 @@ impl eframe::App for FitsApp {
         }
         }
         #[cfg(feature="pro")] self.poll_layer_preview(ctx);
-        if self.image.is_none() && !self.loading && self.error.is_empty() && !self.path.is_empty() {
+        if self.initial_request_pending && self.image.is_none() && !self.loading && self.error.is_empty() && !self.path.is_empty() {
+            self.initial_request_pending = false;
             self.request(ctx, self.requested_hdu);
         }
         let mut preview_changed=false;
@@ -1076,11 +1099,10 @@ impl eframe::App for FitsApp {
         #[cfg(feature="pro")] self.prepare_pro_dock(ctx,false);
         self.commands(ctx);
         self.selection.validate(self.generation,self.image.as_ref().map(|i|i.info.path.as_str()),self.image.as_ref().map(|i|i.info.hdu),self.remote.as_ref().map(|r|r.manifest.source_version.as_str()),self.loading);
-        self.selection.toolbar(ctx);
         self.tools.apply_theme(ctx);
         self.sync_coordinates(ctx);
-        self.shortcuts(ctx);
         if !self.selection.active(){if let Some(action)=self.tools.shortcut(ctx){self.action(&action,ctx);}}
+        self.shortcuts(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
             let dropped = ctx.input(|i| {
@@ -1111,7 +1133,9 @@ impl eframe::App for FitsApp {
         #[cfg(feature="pro")]
         {
         self.sync_pro(ctx);
-        let multi_action=if spectrum{ribbon_multi_action}else if let Some(multi)=&mut self.multi{
+        // Image and spectrum PRO share one document row; the spectrum ribbon keeps only Files + cache (UI-07).
+        // 图像与光谱 PRO 共用同一文档标签行，避免两套并行文件标签。
+        let multi_action=if let Some(multi)=&mut self.multi{
             documents_shown=true;let (action,selected)=multi.toolbar_with_documents(ctx,&mut self.documents);document_action=selected;action.or(ribbon_multi_action)
         }else{ribbon_multi_action};
         if let Some(action)=multi_action {
@@ -1128,6 +1152,8 @@ if let Some(pro)=&mut self.pro{pro.send(ctx,&self.science,self.generation,"expor
         // Documents sit below every top toolbar, directly before the image workspace.
         if !documents_shown{document_action=self.documents.toolbar(ctx);}
         if let Some(action)=document_action{let result=match action{document_tabs::Action::Select(i)=>self.select_document(ctx,i),document_tabs::Action::Close(i)=>self.close_document_tab(ctx,i)};if let Err(error)=result{self.error=error;}}
+        // Keep manual-selection banner below ribbon and document tabs so top toolbars stay stable.
+        self.selection.toolbar(ctx);
         self.sync_coordinates(ctx);
         let available=self.api.is_some() || self.science.local.is_some();
         if !spectrum{if is_pro && self.image.is_some(){self.coordinates.tick(ctx,&self.science,self.generation);}else{self.coordinates.panel(ctx,&self.science,self.generation,self.image.as_deref(),self.wcs_result.as_ref(),self.cursor_pixel,available,&mut self.popup_windows);}}
@@ -1162,9 +1188,24 @@ if let Some(pro)=&mut self.pro{if !pro.busy{pro.select("line_profile");pro.param
         if let Some(image)=&self.image{self.regions.measure_selected(image);}
         if previous_render!=self.tools.prefs.render {self.dirty=true;}
         let status=egui::TopBottomPanel::bottom("status").exact_height(40.).resizable(false).show(ctx, |ui| {
-                let error=if !self.error.is_empty(){self.error.as_str()}else{self.remote.as_ref().map_or("",|remote|remote.error.as_str())};
+                let error=if !self.error.is_empty(){self.error.clone()}else{self.remote.as_ref().map_or(String::new(),|remote|remote.error.clone())};
                 if !error.is_empty() {
-                    ui.add(egui::Label::new(egui::RichText::new(error).color(Color32::from_rgb(255,150,130))).truncate()).on_hover_text(error);
+                    // First row only: truncated summary + details popup (scroll/copy) + dismiss; panel stays 40px (UI-10).
+                    // 错误仍只占第一行：截断摘要 + 详情（可滚动、可复制）+ 关闭，底栏固定两行高度不变。
+                    let size=ui.spacing().interact_size.y.min(18.);let mut dismiss=false;
+                    ui.horizontal(|ui|{
+                        ui.set_height(size);let gap=ui.spacing().item_spacing.x;
+                        let summary=(ui.available_width()-2.*(size+gap)).max(0.);
+                        ui.add_sized([summary,size],egui::Label::new(egui::RichText::new(&error).color(ui.visuals().error_fg_color)).truncate()).on_hover_text(&error);
+                        let more=crate::icons::ghost_icon_button(ui,crate::icons::Icon::More,crate::i18n::t("Error details"),size,None);
+                        egui::Popup::menu(&more).style(crate::ui_style::menu_style).show(|ui|{
+                            ui.set_max_width(480.);
+                            egui::ScrollArea::vertical().id_salt("status-error-details").max_height(220.).show(ui,|ui|{ui.add(egui::Label::new(egui::RichText::new(&error).monospace()).wrap().selectable(true));});
+                            if ui.button(crate::i18n::t("Copy details")).clicked(){ui.ctx().copy_text(error.clone());ui.close();}
+                        });
+                        if crate::icons::ghost_icon_button(ui,crate::icons::Icon::Close,crate::i18n::t("Dismiss error"),size,None).clicked(){dismiss=true;}
+                    });
+                    if dismiss{self.error.clear();if let Some(remote)=&mut self.remote{remote.error.clear();}}
                 } else if let Some(image) = &self.image {
                     let dimensions=if image.spectrum.is_some(){format!("{} · {} {}",crate::i18n::t("Spectrum"),image.info.width,crate::i18n::t("samples"))}else{format!("{} × {} · BITPIX {}",image.info.width,image.info.height,image.info.bitpix)};
                     let details=format!("{dimensions} · {} {} · HDU {}",self.stats.finite,crate::i18n::t(if self.remote.is_some(){"valid display samples"}else{"valid values"}),image.info.hdu);
@@ -1222,8 +1263,9 @@ if let Some(pro)=&mut self.pro{if !pro.busy{pro.select("line_profile");pro.param
         }
         self.selection.observe_view(self.low,self.high);
         self.cursor_pixel=None;
+        let theme_colors = ui_style::colors(ctx);
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(13, 17, 23)).inner_margin(egui::Margin{right:if is_pro && !self.tools.prefs.pro_collapsed(spectrum){6}else{0},..Default::default()}))
+            .frame(egui::Frame::NONE.fill(theme_colors.surface_canvas).inner_margin(egui::Margin{right:if is_pro && !self.tools.prefs.pro_collapsed(spectrum){6}else{0},..Default::default()}))
             .show(ctx, |ui| {
                 if let Some(image)=&self.image {
                     if image.spectrum.is_some() {
@@ -1257,7 +1299,7 @@ if let Some(pro)=&mut self.pro{if !pro.busy{pro.select("line_profile");pro.param
                             .min((area.height() - 24.0) / rotated.y)
                             .max(0.005);
                     }
-                    let controls_hover=ctx.input(|input|input.pointer.interact_pos()).is_some_and(|p|p.x>area.right()-210. && p.y>area.bottom()-38.);
+                    let controls_hover=self.overlay_controls_rect.zip(ctx.input(|input|input.pointer.interact_pos())).is_some_and(|(rect,p)|rect.contains(p));
                     let transform=image_transform::ImageTransform::new(center+self.pan,dimensions,self.zoom,self.rotation_deg);
                     #[cfg(feature="pro")] let picking=self.pro.as_ref().is_some_and(|pro|pro.picking());
                     #[cfg(not(feature="pro"))] let picking=false;
@@ -1345,8 +1387,11 @@ if let Some(pro)=&mut self.pro{pro.overlay(&clipped,transform,self.wcs_result.as
                             }
                         }
                     }
-                    if image_display::rotation_controls(ui,area,&mut self.rotation_deg){ctx.request_repaint();}
+                    let (rotated, controls_rect) = image_display::rotation_controls(ui, area, &mut self.rotation_deg);
+                    self.overlay_controls_rect = Some(controls_rect);
+                    if rotated { ctx.request_repaint(); }
                 } else {
+                    self.overlay_controls_rect = None;
                     painter.text(
                         center,
                         egui::Align2::CENTER_CENTER,
@@ -1356,7 +1401,7 @@ if let Some(pro)=&mut self.pro{pro.overlay(&clipped,transform,self.wcs_result.as
                             crate::i18n::t("Open a FITS image")
                         },
                         egui::FontId::proportional(23.0),
-                        Color32::from_gray(155),
+                        theme_colors.empty_text,
                     );
                 }
             });

@@ -176,5 +176,128 @@ class ScientificWcs(unittest.TestCase):
                 worker.close()
 
 
+@unittest.skipUnless(HAS_SCIENCE, "External NumPy/Astropy are required for scientific WCS validation")
+class LookupTableWcs(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        from astropy.io import fits
+        from astropy.wcs import DistortionLookupTable, WCS
+
+        directory = tempfile.TemporaryDirectory(prefix="fitsviewer-lookup-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.worker = science.Worker(self.root / "cache")
+        self.addCleanup(self.worker.close)
+        owner(self.worker)
+        self.model = WCS(naxis=2)
+        self.model.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        self.model.wcs.crval = [30., 10.]
+        self.model.wcs.crpix = [16.5, 16.5]
+        self.model.wcs.cdelt = [-1. / 3600, 1. / 3600]
+        self.model.wcs.radesys = "ICRS"
+        def table(values):
+            return DistortionLookupTable(np.array(values, dtype="f4"), (1., 1.), (1., 1.), (31., 31.))
+        self.model.cpdis1 = table([[.1, 1.6], [.5, 1.7]])
+        self.model.cpdis2 = table([[.4, .2], [1.4, 1.]])
+        self.model.det2im1 = table([[.4, .6], [1.1, 1.3]])
+        hdus = self.model.to_fits(relax=True)
+        y, x = np.indices((32, 32))
+        hdus[0].data = (x + 2. * y).astype("f4")
+        self.path = self.root / "lookup.fits"
+        hdus.writeto(self.path)
+        hdus.close()
+        self.params = dict(path=str(self.path), hdu=0)
+
+    def test_external_tables_survive_close_and_drive_coordinates_footprint_and_export(self):
+        import numpy as np
+        from astropy.coordinates import FK5, SkyCoord
+        from astropy.time import Time
+        from astropy.wcs.utils import pixel_to_skycoord, skycoord_to_pixel
+        from fitsviewer_archive_geometry import image_field
+        import fitsviewer_export
+
+        _, cached = self.worker.celestial(self.params)
+        self.assertIsNotNone(cached.cpdis1)
+        self.assertIsNotNone(cached.det2im1)
+        points = [[3., 5.], [27., 23.]]
+        x, y = np.array(points).T
+        expected = pixel_to_skycoord(x, y, self.model, mode="all")
+        linear = pixel_to_skycoord(x, y, self.model, mode="wcs")
+        self.assertGreater(float(expected.separation(linear).arcsec.min()), .1)
+        with patch.object(self.worker, "image", wraps=self.worker.image) as read:
+            answer = self.worker.wcs(dict(self.params, points=points))
+            read.assert_not_called()
+        self.assertTrue(answer["distortion"])
+        frame = FK5(equinox=Time("J2000"))
+        actual = SkyCoord([point["ra_deg"] for point in answer["points"]],
+                          [point["dec_deg"] for point in answer["points"]], unit="deg", frame=frame)
+        self.assertLess(float(actual.separation(expected.transform_to(frame)).arcsec.max()), 1.e-6)
+        corner = pixel_to_skycoord(-.5, -.5, self.model, mode="all").icrs
+        field = image_field(self.worker, self.params)
+        np.testing.assert_allclose(field["field_boundary_icrs"][0], [corner.ra.deg, corner.dec.deg], atol=1e-10, rtol=0)
+
+        rotate = fitsviewer_export.rotated_wcs
+        def check_rotation(model, affine):
+            rotated = rotate(model, affine)
+            display = affine.transform(points)
+            np.testing.assert_allclose(rotated.pixel_to_world_values(*display.T),
+                                       (expected.ra.deg, expected.dec.deg), atol=1e-10, rtol=0)
+            np.testing.assert_allclose(np.array(rotated.world_to_pixel_values(expected.ra.deg, expected.dec.deg)).T,
+                                       display, atol=1.e-4, rtol=0)
+            return rotated
+        with patch.object(fitsviewer_export, "rotated_wcs", side_effect=check_rotation) as wrapped:
+            result = fitsviewer_export.export(self.worker, dict(self.params, width=240, height=240,
+                                              colorbar=False, wcs_axes=True, view={"rotation_deg": 37.}))
+            wrapped.assert_called_once()
+        self.assertTrue(Path(result["_path"]).read_bytes().startswith(b"\x89PNG"))
+
+        from astropy.io import fits
+        from astropy.wcs import WCS
+        result = self.worker.reproject(dict(self.params, width=8, height=8, use_image_center=True))
+        with fits.open(result["_path"]) as hdus:
+            target = WCS(hdus[0].header)
+            yy, xx = np.indices((8, 8))
+            sky = pixel_to_skycoord(xx, yy, target)
+            sx, sy = skycoord_to_pixel(sky, self.model, mode="all")
+            np.testing.assert_allclose(hdus[0].data, sx + 2. * sy, atol=1.e-4, rtol=0)
+
+    def test_missing_or_damaged_lookup_reports_image_hdu_and_table(self):
+        from astropy.io import fits
+        import numpy as np
+
+        for extension, version, damaged in (("WCSDVARR", 2, False), ("D2IMARR", 1, False), ("D2IMARR", 1, True)):
+            with self.subTest(extension=extension, version=version, damaged=damaged):
+                path = self.root / f"{extension}-{damaged}.fits"
+                with fits.open(self.path, memmap=False) as hdus:
+                    if damaged:
+                        hdus[extension, version].data[0, 0] = np.nan
+                    else:
+                        del hdus[extension, version]
+                    hdus.writeto(path)
+                with self.assertRaisesRegex(ValueError, rf"distortion lookup for image HDU 0 .*{extension} EXTVER {version}"):
+                    self.worker.celestial(dict(self.params, path=str(path)))
+                self.assertFalse(self.worker.headers)
+
+    def test_missing_legacy_d2im_is_reported_and_a_replacement_clears_its_marker(self):
+        import warnings
+        import numpy as np
+        from astropy.io import fits
+        from astropy.utils.exceptions import AstropyDeprecationWarning
+
+        header = self.model.to_header()
+        header["AXISCORR"] = 1
+        path = self.root / "legacy.fits"
+        fits.PrimaryHDU(np.zeros((32, 32), dtype="f4"), header).writeto(path)
+        params = dict(self.params, path=str(path))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", AstropyDeprecationWarning)
+            with self.assertRaisesRegex(ValueError, "AXISCORR -> D2IMARR EXTVER 1"):
+                self.worker.celestial(params)
+        override = self.model.to_header().tostring(sep="\n")
+        restored, model = self.worker.celestial(dict(params, wcs_override=override))
+        self.assertNotIn("AXISCORR", restored)
+        self.assertFalse(model.has_distortion)
+
+
 if __name__ == "__main__":
     unittest.main()

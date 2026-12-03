@@ -29,8 +29,6 @@ use crate::hdu::Value::Logical;
 //use super::AsyncHDU;
 use crate::async_fits;
 use crate::fits;
-use crate::hdu::primary::consume_next_card;
-use log::error;
 /// An enumeration of the supported FITS Header Data Unit types.
 #[derive(Debug, PartialEq)]
 pub enum HDU {
@@ -45,6 +43,18 @@ pub enum HDU {
 }
 
 use std::io::Read;
+// Include header padding in the limit, matching the FITS reader's 2880-byte
+// boundary checks. Stop before reading or allocating a card outside that budget.
+const MAX_HEADER_BYTES: usize = 1024 * 1024 / 2880 * 2880;
+
+fn check_end_card(raw: &CardBuf) -> Result<(), Error> {
+    if raw.starts_with(b"END") && raw[3..].iter().all(|&byte| byte == b' ') {
+        Ok(())
+    } else {
+        Err(Error::StaticError("Invalid FITS END card"))
+    }
+}
+
 fn consume_cards<R>(reader: &mut R, num_bytes_read: &mut usize) -> Result<Vec<Card>, Error>
 where
     R: Read,
@@ -54,15 +64,30 @@ where
 
     /* Consume cards until `END` is reached */
     loop {
-        consume_next_card(reader, &mut card_80_bytes_buf, num_bytes_read)
-            // Precise the error that we did not encounter the END stopping card
-            .inspect_err(|_e| {
-                error!("Fail reading the header without encountering the END card");
-            })?;
+        if *num_bytes_read + card_80_bytes_buf.len() > MAX_HEADER_BYTES {
+            return Err(Error::StaticError("FITS header exceeds 1 MiB before END"));
+        }
+        let start = if *num_bytes_read == 0 {
+            // Zero bytes here is ordinary EOF after the last HDU. A partial
+            // first card or any later EOF is a malformed header.
+            reader.read_exact(&mut card_80_bytes_buf[..1])?;
+            *num_bytes_read = 1;
+            1
+        } else {
+            0
+        };
+        match reader.read_exact(&mut card_80_bytes_buf[start..]) {
+            Ok(()) => *num_bytes_read += card_80_bytes_buf.len() - start,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return Err(Error::StaticError("FITS header ended before END"));
+            }
+            Err(error) => return Err(error.into()),
+        }
 
         if let Ok(card) = Card::try_from(&card_80_bytes_buf) {
             cards.push(card);
             if Some(&Card::End) == cards.last() {
+                check_end_card(&card_80_bytes_buf)?;
                 break;
             }
         } else {
@@ -88,6 +113,9 @@ where
 
     /* Consume cards until `END` is reached */
     loop {
+        if *num_bytes_read + card_80_bytes_buf.len() > MAX_HEADER_BYTES {
+            return Err(Error::StaticError("FITS header exceeds 1 MiB before END"));
+        }
         consume_next_card_async(reader, &mut card_80_bytes_buf, num_bytes_read)
             .await
             // Precise the error that we did not encounter the END stopping card
@@ -97,6 +125,7 @@ where
         if let Ok(card) = Card::try_from(&card_80_bytes_buf) {
             cards.push(card);
             if Some(&Card::End) == cards.last() {
+                check_end_card(&card_80_bytes_buf)?;
                 break;
             }
         } else {

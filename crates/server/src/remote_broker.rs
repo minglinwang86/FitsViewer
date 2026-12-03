@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant, SystemTime},
 };
 type Error = (StatusCode, String);
@@ -49,13 +49,31 @@ pub fn lifecycle_only(operation: &str) -> bool {
     .contains(&operation)
 }
 
+pub fn job_terminal(operation: &str, value: &Value) -> bool {
+    ["job_status", "job_cancel"].contains(&operation)
+        && matches!(
+            value["state"].as_str(),
+            Some("completed" | "cancelled" | "failed" | "consumed" | "worker_lost")
+        )
+}
+
+fn job_identity(value: &Value) -> Value {
+    let mut identity = json!({});
+    for key in ["_viewer_session", "_document_generation", "_role_epoch", "_science_role", "_gaia_generation"] {
+        if let Some(tag) = value.get(key) {
+            identity[key] = tag.clone();
+        }
+    }
+    identity
+}
+
 struct Grant {
     path: PathBuf,
     file: File,
     length: u64,
     modified: Option<SystemTime>,
     created: Instant,
-    source: Mutex<Option<Arc<super::remote_sources::Source>>>,
+    source: Mutex<Weak<super::remote_sources::Source>>,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -119,7 +137,7 @@ impl Grant {
             length: meta.len(),
             modified: meta.modified().ok(),
             created: Instant::now(),
-            source: Mutex::new(None),
+            source: Mutex::new(Weak::new()),
             #[cfg(unix)]
             device: meta.dev(),
             #[cfg(unix)]
@@ -182,17 +200,45 @@ struct Ticket {
 pub struct ReadLease {
     grant: Arc<Grant>,
     store: Arc<super::remote_sources::Store>,
+    source: Arc<Mutex<Option<Arc<super::remote_sources::Source>>>>,
+    attempt: Option<Attempt>,
 }
 impl ReadLease {
+    fn new(grant: Arc<Grant>, store: Arc<super::remote_sources::Store>) -> Self {
+        Self {
+            grant,
+            store,
+            source: Arc::new(Mutex::new(None)),
+            attempt: None,
+        }
+    }
+
+    pub fn prepared(&self) -> Result<Arc<super::remote_sources::Source>, String> {
+        self.source
+            .lock()
+            .map_err(|_| "Private source lease lock failed")?
+            .clone()
+            .ok_or_else(|| "Private source was not prepared".into())
+    }
+
     pub fn prepare(&self) -> Result<Arc<super::remote_sources::Source>, String> {
         self.grant.check().map_err(|e| e.1)?;
         let mut slot = self
-            .grant
             .source
             .lock()
             .map_err(|_| "Private source lease lock failed")?;
         if slot.is_none() {
-            *slot = Some(self.store.capture(&self.grant.path, &self.grant.file)?);
+            let mut cached = self
+                .grant
+                .source
+                .lock()
+                .map_err(|_| "Private source lease lock failed")?;
+            let source = match cached.upgrade() {
+                Some(source) => source,
+                None => self.store.capture(&self.grant.path, &self.grant.file)?,
+            };
+            *cached = Arc::downgrade(&source);
+            *slot = Some(source);
         }
         let source = slot.as_ref().unwrap().clone();
         self.grant.check().map_err(|e| e.1)?;
@@ -200,6 +246,12 @@ impl ReadLease {
         Ok(source)
     }
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Attempt {
+    request: String,
+    epoch: u64,
+}
+
 struct Scope {
     channel: String,
     request: Option<String>,
@@ -208,11 +260,62 @@ struct Scope {
     created: Instant,
     touched: Instant,
     owners: HashMap<String, String>,
-    documents: HashMap<(String, String), u64>,
+    followed: Option<Attempt>,
+    documents: HashMap<(String, u64), Attempt>,
+    released_documents: HashMap<String, u64>,
+    image_sources: Vec<ReadLease>,
     jobs: HashSet<String>,
     artifacts: HashSet<String>,
     job_sources: HashMap<String, Vec<ReadLease>>,
     job_lifecycle: HashMap<String, Value>,
+}
+impl Scope {
+    fn owner(&mut self, input: &str) -> Result<String, Error> {
+        if input.is_empty() || input.len() > 256 {
+            return Err(forbidden("Remote science requests require a viewer identity"));
+        }
+        if !self.owners.contains_key(input) && self.owners.len() >= 16 {
+            return Err(forbidden("Too many viewer identities in this capability"));
+        }
+        Ok(self.owners
+            .entry(input.into())
+            .or_insert_with(|| format!("fver-{}", id()))
+            .clone())
+    }
+
+    fn bind_document(&mut self, owner: &str, generation: u64, attempt: Attempt) -> Result<(), Error> {
+        if self.document_released(owner, generation) {
+            return Err((StatusCode::CONFLICT, "Document science lease ended".into()));
+        }
+        let key = (owner.into(), generation);
+        if !self.documents.contains_key(&key) && self.documents.len() >= 128 {
+            return Err((StatusCode::TOO_MANY_REQUESTS, "Remote document tracking is full; close unused requests or open a fresh fver link".into()));
+        }
+        self.documents.entry(key).or_insert(attempt);
+        Ok(())
+    }
+
+    fn release_document(&mut self, owner: &str, generation: u64) {
+        self.released_documents
+            .entry(owner.to_owned())
+            .and_modify(|released| *released = (*released).max(generation))
+            .or_insert(generation);
+        self.documents
+            .retain(|(session, document), _| session != owner || *document > generation);
+        self.job_sources.retain(|job, _| {
+            let lifecycle = &self.job_lifecycle[job];
+            lifecycle["_viewer_session"] != owner
+                || lifecycle["_document_generation"]
+                    .as_u64()
+                    .is_some_and(|document| document > generation)
+        });
+    }
+
+    fn document_released(&self, owner: &str, generation: u64) -> bool {
+        self.released_documents
+            .get(owner)
+            .is_some_and(|released| generation <= *released)
+    }
 }
 pub struct Release {
     pub owner: String,
@@ -231,11 +334,19 @@ struct Channel {
     touched: Instant,
     sequence: u64,
 }
+impl Channel {
+    fn attempt(&self, attempt: &Attempt) -> Option<&Intent> {
+        self.requests
+            .iter()
+            .find(|intent| intent.active() && intent.id == attempt.request && intent.epoch == attempt.epoch)
+    }
+}
 struct Intent {
     id: String,
     epoch: u64,
     seq: u64,
     path: String,
+    grant: Option<Arc<Grant>>,
     hdu: Option<u64>,
     route: String,
     state: String,
@@ -243,6 +354,17 @@ struct Intent {
     updated: Instant,
 }
 impl Intent {
+    fn attempt(&self) -> Attempt {
+        Attempt {
+            request: self.id.clone(),
+            epoch: self.epoch,
+        }
+    }
+
+    fn active(&self) -> bool {
+        !["cancelled", "closed", "expired", "superseded", "failed"].contains(&self.state.as_str())
+    }
+
     fn value(&self) -> Value {
         json!({"request_id":self.id,"attempt_epoch":self.epoch,"seq":self.seq,"path":self.path,"hdu":self.hdu,"route":self.route,"state":self.state})
     }
@@ -302,13 +424,14 @@ impl Broker {
                 {
                     request.state = "unknown".into();
                 }
+                if !request.active() {
+                    request.grant = None;
+                }
             }
             channel.grants.retain(|g| {
                 g.created.elapsed() < SESSION_MAX
                     && channel.requests.iter().any(|r| {
-                        Path::new(&r.path) == g.path
-                            && !["cancelled", "closed", "expired", "superseded", "failed"]
-                                .contains(&r.state.as_str())
+                        r.grant.as_ref().is_some_and(|grant| Arc::ptr_eq(grant, g))
                     })
             });
         }
@@ -319,8 +442,7 @@ impl Broker {
                         &r.id == id
                             && r.created.elapsed() < SESSION_MAX
                             && s.attempt == Some(r.epoch)
-                            && !["cancelled", "closed", "expired", "superseded", "failed"]
-                                .contains(&r.state.as_str())
+                            && r.active()
                     })
                 })
             });
@@ -337,12 +459,23 @@ impl Broker {
             keep
         });
         for scope in self.scopes.values_mut() {
-            scope.documents.retain(|(_, request), _| {
-                self.channels[&scope.channel]
-                    .requests
-                    .iter()
-                    .any(|r| &r.id == request)
+            let channel = &self.channels[&scope.channel];
+            if scope.followed.as_ref().is_some_and(|attempt| channel.attempt(attempt).is_none()) {
+                scope.followed = None;
+            }
+            scope.image_sources.retain(|lease| {
+                channel.requests.iter().any(|intent| {
+                    intent.grant.as_ref().is_some_and(|grant| Arc::ptr_eq(grant, &lease.grant))
+                })
             });
+            let ended: Vec<_> = scope.documents.iter()
+                .filter(|(_, attempt)| channel.attempt(attempt).is_none())
+                .map(|((owner, generation), _)| (owner.clone(), *generation))
+                .collect();
+            for (owner, generation) in ended {
+                scope.release_document(&owner, generation);
+                self.released.push(Release {owner, generation: Some(generation)});
+            }
         }
     }
     fn channel(&mut self, name: &str) -> Result<&mut Channel, Error> {
@@ -381,9 +514,7 @@ impl Broker {
                 .requests
                 .iter()
                 .find(|r| &r.id == request)?;
-            if scope.attempt != Some(intent.epoch)
-                || ["cancelled", "expired", "superseded", "closed"].contains(&intent.state.as_str())
-            {
+            if scope.attempt != Some(intent.epoch) || !intent.active() {
                 return None;
             }
         }
@@ -392,17 +523,42 @@ impl Broker {
         Some(token.into())
     }
     pub fn resolve(&mut self, token: &str, path: &str) -> Result<PathBuf, Error> {
-        self.resolve_permission(token, path, true)
-    }
-    fn resolve_permission(
-        &mut self,
-        token: &str,
-        path: &str,
-        read: bool,
-    ) -> Result<PathBuf, Error> {
         self.scope(token)
             .ok_or_else(|| forbidden("Viewing capability expired; run fver again"))?;
-        let scope = &self.scopes[token];
+        self.resolve_permission(&self.scopes[token], path, true, None)
+    }
+    fn intent_for_path<'a>(
+        &'a self,
+        scope: &Scope,
+        path: &Path,
+        document: Option<&Attempt>,
+    ) -> Option<&'a Intent> {
+        let channel = &self.channels[&scope.channel];
+        if let Some(request) = &scope.request {
+            return channel.requests.iter().find(|r| {
+                &r.id == request && scope.attempt == Some(r.epoch) && Path::new(&r.path) == path
+            });
+        }
+        for attempt in [document, scope.followed.as_ref()].into_iter().flatten() {
+            if let Some(intent) = channel.attempt(attempt) {
+                if Path::new(&intent.path) == path {
+                    return Some(intent);
+                }
+            }
+        }
+        let grant = channel.grants.iter().rev().find(|grant| grant.path == path)?;
+        channel.requests.iter().rev().find(|intent| {
+            intent.grant.as_ref().is_some_and(|other| Arc::ptr_eq(other, grant))
+        })
+    }
+
+    fn resolve_permission(
+        &self,
+        scope: &Scope,
+        path: &str,
+        read: bool,
+        document: Option<&Attempt>,
+    ) -> Result<PathBuf, Error> {
         if let Some(artifact) = path.strip_prefix("artifact:") {
             if scope.artifacts.contains(artifact) {
                 return Ok(PathBuf::from(path));
@@ -416,18 +572,9 @@ impl Broker {
         }
         let channel = &self.channels[&scope.channel];
         let requested = Path::new(path);
-        let grant = channel.grants.iter().find(|g| g.path == requested);
-        if let Some(request) = &scope.request {
-            if channel
-                .requests
-                .iter()
-                .find(|r| &r.id == request)
-                .is_none_or(|r| Path::new(&r.path) != requested)
-            {
-                return Err(forbidden(
-                    "Native capability is limited to its selected file",
-                ));
-            }
+        let intent = self.intent_for_path(scope, requested, document);
+        if scope.request.is_some() && intent.is_none() {
+            return Err(forbidden("Fixed capability is limited to its selected file"));
         }
         if !read
             && channel
@@ -437,82 +584,142 @@ impl Broker {
         {
             return Ok(requested.into());
         }
-        let grant = grant
+        let grant = intent.and_then(|intent| intent.grant.as_ref())
             .ok_or_else(|| forbidden("This file was not explicitly authorized for this target"))?;
         grant.check()
     }
-    pub fn image_lease(&mut self, token: &str, path: &str) -> Result<Option<ReadLease>, Error> {
-        self.resolve(token, path)?;
+    pub fn image_lease(
+        &mut self,
+        token: &str,
+        path: &str,
+        session: Option<&str>,
+        generation: Option<u64>,
+    ) -> Result<Option<ReadLease>, Error> {
+        self.scope(token)
+            .ok_or_else(|| forbidden("Viewing capability expired; run fver again"))?;
+        if path.starts_with("artifact:") {
+            self.resolve(token, path)?;
+            return Ok(None);
+        }
         let scope = &self.scopes[token];
-        Ok(self.channels[&scope.channel]
-            .grants
-            .iter()
-            .find(|g| g.path == Path::new(path))
-            .map(|grant| ReadLease {
-                grant: grant.clone(),
-                store: self.sources.clone(),
-            }))
+        if scope.only_artifact.is_some() {
+            return Err(forbidden("Download ticket authorizes only its exported artifact"));
+        }
+        let document = session
+            .and_then(|session| scope.owners.get(session))
+            .zip(generation)
+            .and_then(|(owner, generation)| scope.documents.get(&(owner.clone(), generation)));
+        let intent = self.intent_for_path(scope, Path::new(path), document)
+            .ok_or_else(|| forbidden("This image is outside the viewing capability"))?;
+        let grant = intent.grant.clone()
+            .ok_or_else(|| forbidden("This image authorization ended"))?;
+        let attempt = intent.attempt();
+        let scope = self.scopes.get_mut(token).unwrap();
+        if let Err(error) = grant.check() {
+            scope.image_sources.retain(|lease| !Arc::ptr_eq(&lease.grant, &grant));
+            return Err(error);
+        }
+        let lease = match scope.image_sources.iter().find(|lease| Arc::ptr_eq(&lease.grant, &grant)) {
+            Some(lease) => lease.clone(),
+            None => {
+                let lease = ReadLease::new(grant, self.sources.clone());
+                scope.image_sources.push(lease.clone());
+                lease
+            }
+        };
+        Ok(Some(ReadLease {attempt: Some(attempt), ..lease}))
     }
-    pub fn leases(&mut self, token: &str, params: &Value) -> Vec<ReadLease> {
+
+    pub fn confirm_image(
+        &mut self,
+        token: &str,
+        lease: &ReadLease,
+        session: Option<&str>,
+        generation: Option<u64>,
+    ) -> Result<(), Error> {
+        self.scope(token)
+            .ok_or_else(|| forbidden("Viewing capability expired; run fver again"))?;
+        let attempt = lease.attempt.as_ref().ok_or_else(|| forbidden("Image open attempt is unavailable"))?;
+        let scope = self.scopes.get_mut(token).unwrap();
+        let intent = self.channels[&scope.channel].attempt(attempt)
+            .ok_or((StatusCode::CONFLICT, "Image open attempt ended".into()))?;
+        if let (Some(session), Some(generation)) = (session, generation) {
+            let owner = scope.owner(session)?;
+            if scope.request.is_some()
+                || scope.followed.as_ref() == Some(attempt)
+                || (scope.followed.is_none() && intent.state != "queued")
+            {
+                scope.bind_document(&owner, generation, attempt.clone())?;
+            }
+        }
+        Ok(())
+    }
+    pub fn leases(&self, token: &str, operation: &str, params: &Value) -> Vec<ReadLease> {
         let scope = &self.scopes[token];
-        let grants = &self.channels[&scope.channel].grants;
-        let mut leases = scope
-            .job_sources
-            .get(params["job_id"].as_str().unwrap_or(""))
-            .cloned()
-            .unwrap_or_default();
+        if operation == "job_status" {
+            return scope.job_sources
+                .get(params["job_id"].as_str().unwrap_or(""))
+                .cloned()
+                .unwrap_or_default();
+        }
+        let document = params["_viewer_session"].as_str()
+            .zip(params["_document_generation"].as_u64())
+            .and_then(|(owner, generation)| scope.documents.get(&(owner.into(), generation)));
         fn collect(
+            broker: &Broker,
+            scope: &Scope,
             value: &Value,
-            grants: &VecDeque<Arc<Grant>>,
-            store: &Arc<super::remote_sources::Store>,
+            document: Option<&Attempt>,
             leases: &mut Vec<ReadLease>,
         ) {
             match value {
                 Value::Object(map) => {
                     for value in map.values() {
-                        collect(value, grants, store, leases)
+                        collect(broker, scope, value, document, leases)
                     }
                 }
                 Value::Array(values) => {
                     for value in values {
-                        collect(value, grants, store, leases)
+                        collect(broker, scope, value, document, leases)
                     }
                 }
                 Value::String(path) => {
-                    if let Some(grant) = grants.iter().find(|g| g.path == Path::new(path)) {
-                        if !leases.iter().any(|l| l.grant.path == grant.path) {
-                            leases.push(ReadLease {
-                                grant: grant.clone(),
-                                store: store.clone(),
-                            });
+                    if let Some(grant) = broker.intent_for_path(scope, Path::new(path), document)
+                        .and_then(|intent| intent.grant.as_ref())
+                    {
+                        if !leases.iter().any(|lease| Arc::ptr_eq(&lease.grant, grant)) {
+                            leases.push(ReadLease::new(grant.clone(), broker.sources.clone()));
                         }
                     }
                 }
                 _ => {}
             }
         }
-        collect(params, grants, &self.sources, &mut leases);
+        let mut leases = Vec::new();
+        collect(self, scope, params, document, &mut leases);
         leases
     }
     pub fn lifecycle(&self, token: &str, params: &Value) -> Value {
-        self.scopes
+        let job = params["job_id"].as_str().unwrap_or("");
+        let mut lifecycle = self.scopes
             .get(token)
-            .and_then(|scope| {
-                scope
-                    .job_lifecycle
-                    .get(params["job_id"].as_str().unwrap_or(""))
-            })
+            .and_then(|scope| scope.job_lifecycle.get(job))
             .cloned()
-            .unwrap_or_else(|| params.clone())
+            .unwrap_or_else(|| job_identity(params));
+        if !job.is_empty() {
+            lifecycle["job_id"] = json!(job);
+        }
+        lifecycle
     }
     pub fn logicalize(&self, token: &str, value: &mut Value) {
         if let Some(scope) = self.scopes.get(token) {
             let names = self.channels[&scope.channel]
-                .grants
+                .requests
                 .iter()
+                .filter_map(|intent| intent.grant.as_ref())
                 .filter_map(|g| {
                     g.source.try_lock().ok().and_then(|source| {
-                        source.as_ref().map(|s| {
+                        source.upgrade().map(|s| {
                             (
                                 s.path().to_string_lossy().into_owned(),
                                 g.path.to_string_lossy().into_owned(),
@@ -571,9 +778,9 @@ impl Broker {
             ));
         }
         let target = if operation == "job_start" {
-            params["operation"].as_str().unwrap_or("")
+            params["operation"].as_str().unwrap_or("").to_owned()
         } else {
-            operation
+            operation.to_owned()
         };
         if ![
             "measure",
@@ -617,7 +824,7 @@ impl Broker {
             "identify_stars",
             "xmatch_cds",
         ]
-        .contains(&target)
+        .contains(&target.as_str())
         {
             // Scientific/network jobs can disclose data or change global state. A
             // file-only capability does not silently authorize those extra powers.
@@ -631,12 +838,59 @@ impl Broker {
         {
             return Err(forbidden("Task does not belong to this viewing capability"));
         }
+        let input = params["_viewer_session"].as_str().unwrap_or("").to_owned();
+        let generation = params["_document_generation"]
+            .as_u64()
+            .ok_or_else(|| forbidden("Remote science requires an explicit document generation"))?;
+        let owner = self.scopes.get_mut(token).unwrap().owner(&input)?;
+        let scope = &self.scopes[token];
+        let channel = &self.channels[&scope.channel];
+        let key = (owner.clone(), generation);
+        let bound = scope.documents.get(&key);
+        let explicit = match (params.get("request_id"), params.get("attempt_epoch")) {
+            (None, None) => None,
+            (Some(request), Some(epoch)) => {
+                let attempt = Attempt {
+                    request: request.as_str().ok_or_else(|| forbidden("Invalid open request identity"))?.into(),
+                    epoch: epoch.as_u64().ok_or_else(|| forbidden("Invalid open attempt epoch"))?,
+                };
+                let intent = channel.attempt(&attempt)
+                    .ok_or((StatusCode::CONFLICT, "Stale open attempt".into()))?;
+                let belongs = if let Some(request) = &scope.request {
+                    request == &attempt.request && scope.attempt == Some(attempt.epoch)
+                } else {
+                    scope.followed.as_ref() == Some(&attempt) || bound == Some(&attempt)
+                };
+                if !belongs || intent.state == "queued" || bound.is_some_and(|old| old != &attempt) {
+                    return Err(forbidden("Open attempt is outside this document's capability"));
+                }
+                Some(attempt)
+            }
+            _ => return Err(forbidden("Open request identity requires an attempt epoch")),
+        };
+        let path = params.get("path")
+            .or_else(|| params.get("params").and_then(|p| p.get("path")))
+            .and_then(Value::as_str);
+        let legacy = if bound.is_none() && explicit.is_none() && !lifecycle_only(operation) {
+            path.and_then(|path| self.intent_for_path(scope, Path::new(path), None))
+                .filter(|intent| scope.request.is_some() || intent.state != "queued")
+                .map(Intent::attempt)
+        } else {
+            None
+        };
+        let attempt = bound.or(explicit.as_ref()).or(legacy.as_ref()).cloned();
+        if !lifecycle_only(operation) && attempt.is_none()
+            && !channel.requests.iter().any(Intent::active)
+        {
+            return Err(forbidden("Remote science must belong to an explicit open request"));
+        }
         fn paths(
-            broker: &mut Broker,
-            token: &str,
-            value: &Value,
+            broker: &Broker,
+            scope: &Scope,
+            value: &mut Value,
             key: &str,
             read: bool,
+            document: Option<&Attempt>,
         ) -> Result<(), Error> {
             match value {
                 Value::Object(map) => {
@@ -646,12 +900,12 @@ impl Broker {
                                 "Remote exports stay in the private artifact cache",
                             ));
                         }
-                        paths(broker, token, value, key, read)?;
+                        paths(broker, scope, value, key, read, document)?;
                     }
                 }
                 Value::Array(values) => {
                     for value in values {
-                        paths(broker, token, value, key, read)?;
+                        paths(broker, scope, value, key, read, document)?;
                     }
                 }
                 Value::String(path)
@@ -660,20 +914,21 @@ impl Broker {
                             || ["catalogue", "paths", "preserve_paths"].contains(&key)
                             || path.starts_with("artifact:")) =>
                 {
-                    broker.resolve_permission(token, path, read)?;
+                    let checked = broker.resolve_permission(scope, path, read, document)?;
+                    *path = checked.to_string_lossy().into_owned();
                 }
                 _ => {}
             }
             Ok(())
         }
-        paths(self, token, params, "", !lifecycle_only(operation))?;
+        paths(self, scope, params, "", !lifecycle_only(operation), attempt.as_ref())?;
         if operation == "job_start" && self.scopes[token].jobs.len() >= 64 {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 "This capability has 64 tracked tasks; open a fresh fver link".into(),
             ));
         }
-        if ["export", "rgb", "math_preview", "reproject", "gaia_solve"].contains(&target)
+        if ["export", "rgb", "math_preview", "reproject", "gaia_solve"].contains(&target.as_str())
             && self.scopes[token].artifacts.len() >= 64
         {
             return Err((StatusCode::TOO_MANY_REQUESTS,"This capability has 64 live artifacts; release unused results before creating more".into()));
@@ -683,61 +938,19 @@ impl Broker {
                 "Remote table uploads require a separate explicit grant",
             ));
         }
-        let input = params["_viewer_session"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or_else(|| forbidden("Remote science requests require a viewer identity"))?
-            .to_owned();
-        let scope = &self.scopes[token];
-        let path = params
-            .get("path")
-            .or_else(|| params.get("params").and_then(|p| p.get("path")))
-            .and_then(Value::as_str);
-        let request = scope.request.clone().or_else(|| {
-            self.channels[&scope.channel]
-                .requests
-                .iter()
-                .rev()
-                .find(|r| {
-                    path.map_or(
-                        ["queued", "accepted", "visible", "first_frame", "unknown"]
-                            .contains(&r.state.as_str()),
-                        |p| r.path == p,
-                    )
-                })
-                .map(|r| r.id.clone())
-        });
-        if request.is_none() {
-            return Err(forbidden(
-                "Remote science must belong to an explicit open request",
-            ));
-        }
         let scope = self.scopes.get_mut(token).unwrap();
-        if !scope.owners.contains_key(&input) && scope.owners.len() >= 16 {
-            return Err(forbidden("Too many viewer identities in this capability"));
-        }
-        let owner = scope
-            .owners
-            .entry(input)
-            .or_insert_with(|| format!("fver-{}", id()))
-            .clone();
-        let generation = params["_document_generation"]
-            .as_u64()
-            .ok_or_else(|| forbidden("Remote science requires an explicit document generation"))?;
-        if let Some(request) = request {
-            let key = (owner.clone(), request);
-            if !lifecycle_only(operation)
-                && !scope.documents.contains_key(&key)
-                && scope.documents.len() >= 128
-            {
-                return Err((StatusCode::TOO_MANY_REQUESTS,"Remote document tracking is full; close unused requests or open a fresh fver link".into()));
+        if let Some(attempt) = explicit.or(legacy) {
+            if !["release_document", "release_view"].contains(&operation) {
+                scope.bind_document(&owner, generation, attempt)?;
             }
-            if scope.documents.contains_key(&key) || scope.documents.len() < 128 {
-                scope
-                    .documents
-                    .entry(key)
-                    .and_modify(|old| *old = (*old).max(generation))
-                    .or_insert(generation);
+        }
+        if ["release_document", "release_view"].contains(&operation) {
+            scope.release_document(&owner, generation);
+            if operation == "release_view" {
+                scope.image_sources.clear();
+            } else if let Some(paths) = params["preserve_paths"].as_array() {
+                scope.image_sources.retain(|lease| paths.iter().filter_map(Value::as_str)
+                    .any(|path| Path::new(path) == lease.grant.path));
             }
         }
         fn owners(value: &mut Value, owner: &str) {
@@ -838,6 +1051,12 @@ impl Broker {
             if job.is_some_and(|id| !scope.jobs.contains(id) && scope.jobs.len() >= 64) {
                 return Err("Remote task tracking filled while a job was starting; that new task was cancelled".into());
             }
+            if job.is_some() && lifecycle["_viewer_session"].as_str()
+                .zip(lifecycle["_document_generation"].as_u64())
+                .is_some_and(|(owner, generation)| scope.document_released(owner, generation))
+            {
+                return Err("Remote document ended while its task was starting".into());
+            }
             let mut found = HashSet::new();
             fn collect(
                 value: &Value,
@@ -879,11 +1098,20 @@ impl Broker {
             if let Some(job) = job {
                 scope.jobs.insert(job.into());
                 scope.job_sources.insert(job.into(), leases.to_vec());
-                scope.job_lifecycle.insert(job.into(), lifecycle.clone());
+                scope.job_lifecycle.insert(job.into(), job_identity(lifecycle));
             }
             Ok(())
         } else {
             Err("Remote capability ended before its task completed".into())
+        }
+    }
+    pub fn finish_job(&mut self, token: &str, operation: &str, value: &Value, lifecycle: &Value) {
+        if job_terminal(operation, value) {
+            if let Some(scope) = self.scopes.get_mut(token) {
+                if let Some(job) = lifecycle["job_id"].as_str() {
+                    scope.job_sources.remove(job);
+                }
+            }
         }
     }
     fn scope_for(&mut self, channel: &str, request: Option<String>) -> String {
@@ -902,7 +1130,10 @@ impl Broker {
                 created: Instant::now(),
                 touched: Instant::now(),
                 owners: HashMap::new(),
+                followed: None,
                 documents: HashMap::new(),
+                released_documents: HashMap::new(),
+                image_sources: Vec::new(),
                 jobs: HashSet::new(),
                 artifacts: HashSet::new(),
                 job_sources: HashMap::new(),
@@ -965,6 +1196,18 @@ impl Broker {
                     generation: None,
                 }));
         }
+    }
+    fn cancel_request(&mut self, channel: &str, request_id: &str) -> Result<Value, Error> {
+        let channel = self.channels.get_mut(channel).ok_or_else(|| forbidden("Unknown target"))?;
+        let request = channel.requests.iter_mut().find(|r| r.id == request_id)
+            .ok_or_else(|| forbidden("Unknown request"))?;
+        if request.active() {
+            request.state = "cancelled".into();
+            request.epoch += 1;
+        }
+        let value = request.value();
+        self.clean();
+        Ok(value)
     }
     pub fn instance(&self) -> &str {
         &self.instance
@@ -1082,12 +1325,12 @@ pub async fn register(
 ) -> Response {
     reply((|| {
         control(&state, &headers)?;
-        let grant = Grant::new(
+        let grant = Arc::new(Grant::new(
             input["path"]
                 .as_str()
                 .ok_or_else(|| forbidden("Select a file"))?,
         )
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?);
         let name = input["target"].as_str().unwrap_or("default");
         let route = input["route"].as_str().unwrap_or("auto");
         if !["auto", "browser", "native"].contains(&route) {
@@ -1103,9 +1346,8 @@ pub async fn register(
         }
         let channel = broker.channel(name)?;
         channel.touched = Instant::now();
-        channel.grants.retain(|g| g.path != grant.path);
         let path = grant.path.to_string_lossy().into_owned();
-        channel.grants.push_back(Arc::new(grant));
+        channel.grants.push_back(grant.clone());
         while channel.grants.len() > 32 {
             channel.grants.pop_front();
         }
@@ -1130,6 +1372,7 @@ pub async fn register(
             epoch: 1,
             seq: channel.sequence,
             path,
+            grant: Some(grant),
             hdu: input["hdu"].as_u64(),
             route: routed.into(),
             state: "queued".into(),
@@ -1259,9 +1502,15 @@ pub async fn bootstrap(
                 broker.revoke(&old);
             }
         }
-        let token = broker.scope_for(&ticket.channel, ticket.fixed.then_some(ticket.request));
+        let token = broker.scope_for(&ticket.channel, ticket.fixed.then_some(ticket.request.clone()));
         if !ticket.fixed {
             broker.channels.get_mut(&ticket.channel).unwrap().browser = Some(token.clone());
+            if intent["route"] == "browser" && intent["state"] != "queued" {
+                broker.scopes.get_mut(&token).unwrap().followed = Some(Attempt {
+                    request: ticket.request,
+                    epoch: intent["attempt_epoch"].as_u64().unwrap(),
+                });
+            }
         }
         if let Some(artifact) = &ticket.artifact {
             let owner = format!("fver-download-{}", id());
@@ -1448,6 +1697,12 @@ pub async fn acknowledge(
         }
         request.updated = Instant::now();
         let value = request.value();
+        if !helper && ["claim", "visible", "first_frame"].contains(&action) {
+            let attempt = request.attempt();
+            if let Some(scope) = broker.scopes.get_mut(token).filter(|scope| scope.request.is_none()) {
+                scope.followed = Some(attempt);
+            }
+        }
         if helper && action == "claim" {
             let browser = broker.channels[&channel]
                 .helper
@@ -1504,6 +1759,7 @@ pub async fn browser_link(
             request_id.into()
         } else {
             let path = original.path.clone();
+            let grant = original.grant.clone();
             let hdu = original.hdu;
             c.sequence += 1;
             let intent = Intent {
@@ -1511,6 +1767,7 @@ pub async fn browser_link(
                 epoch: 1,
                 seq: c.sequence,
                 path,
+                grant,
                 hdu,
                 route: "browser".into(),
                 state: "accepted".into(),
@@ -1637,46 +1894,7 @@ pub async fn cancel(
         let mut broker = state.broker.lock().unwrap();
         let channel = input["target"].as_str().unwrap_or("default");
         let request_id = input["request_id"].as_str().unwrap_or("");
-        let c = broker
-            .channels
-            .get_mut(channel)
-            .ok_or_else(|| forbidden("Unknown target"))?;
-        let request = c
-            .requests
-            .iter_mut()
-            .find(|r| r.id == request_id)
-            .ok_or_else(|| forbidden("Unknown request"))?;
-        request.state = "cancelled".into();
-        request.epoch += 1;
-        let path = request.path.clone();
-        let value = request.value();
-        if !c.requests.iter().any(|r| {
-            r.path == path
-                && !["cancelled", "closed", "expired", "superseded", "failed"]
-                    .contains(&r.state.as_str())
-        }) {
-            c.grants.retain(|g| g.path != Path::new(&path));
-        }
-        let mut releases = Vec::new();
-        for s in broker.scopes.values_mut().filter(|s| s.channel == channel) {
-            if s.request.as_deref() == Some(request_id) {
-                releases.extend(s.owners.drain().map(|(_, owner)| Release {
-                    owner,
-                    generation: None,
-                }));
-            } else if s.request.is_none() {
-                releases.extend(
-                    s.documents
-                        .iter()
-                        .filter(|((_, id), _)| id == request_id)
-                        .map(|((owner, _), generation)| Release {
-                            owner: owner.clone(),
-                            generation: Some(*generation),
-                        }),
-                );
-            }
-        }
-        broker.released.extend(releases);
+        let value = broker.cancel_request(channel, request_id)?;
         Ok(json!({"request":value}))
     })())
 }
@@ -1702,12 +1920,13 @@ mod tests {
         let b = b.canonicalize().unwrap();
         let mut broker = Broker::new(true);
         let channel = broker.channel("one").unwrap();
-        channel.grants.push_back(grant);
+        channel.grants.push_back(grant.clone());
         channel.requests.push_back(Intent {
             id: id(),
             epoch: 1,
             seq: 1,
             path: a.to_string_lossy().into_owned(),
+            grant: Some(grant),
             hdu: None,
             route: "browser".into(),
             state: "queued".into(),
@@ -1738,6 +1957,7 @@ mod tests {
             epoch: 1,
             seq: 1,
             path: path.to_string_lossy().into_owned(),
+            grant: None,
             hdu: None,
             route: route.into(),
             state: state.into(),
@@ -1959,9 +2179,25 @@ mod tests {
             .get_mut(&token)
             .unwrap()
             .documents
-            .extend((0..128).map(|n| ((format!("owner-{n}"), request_id.clone()), 1)));
+            .extend((0..128).map(|n| {
+                (
+                    (format!("owner-{n}"), 1u64),
+                    Attempt {
+                        request: request_id.clone(),
+                        epoch: 1,
+                    },
+                )
+            }));
+        broker.scopes.get_mut(&token).unwrap().followed = Some(Attempt {
+            request: request_id.clone(),
+            epoch: 1,
+        });
+        let mut document_params = json!({"_viewer_session":"a","_document_generation":1,"request_id":request_id,"attempt_epoch":1});
         assert_eq!(
-            broker.science(&token, "wcs", &mut params).unwrap_err().0,
+            broker
+                .science(&token, "wcs", &mut document_params)
+                .unwrap_err()
+                .0,
             StatusCode::TOO_MANY_REQUESTS
         );
         let mut release = json!({"_viewer_session":"a","_document_generation":1,"preserve_paths":["/already-deleted-source.fits"]});

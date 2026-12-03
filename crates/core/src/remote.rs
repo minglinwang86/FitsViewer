@@ -45,6 +45,7 @@ pub fn preview_level(width: usize, height: usize) -> u8 {
 #[cfg(any(not(target_arch = "wasm32"), feature = "offline"))]
 mod access {
     use super::*;
+    use std::fs::File;
     use std::io::{BufReader, Read, Seek, SeekFrom};
     use std::path::{Path, PathBuf};
 
@@ -99,11 +100,16 @@ mod access {
     }
 
     pub fn inspect(path: &Path, options: LoadOptions) -> Result<Plane, String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        inspect_file(&file, path, options)
+    }
+
+    pub fn inspect_file(file: &File, path: &Path, options: LoadOptions) -> Result<Plane, String> {
         options.validate()?;
         std::panic::catch_unwind(|| {
-            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
             let size = file.metadata().map_err(|e| e.to_string())?.len();
             let mut reader = BufReader::new(file);
+            reader.rewind().map_err(|e| e.to_string())?;
             let mut magic = [0u8; 2];
             reader.read_exact(&mut magic).map_err(|e| e.to_string())?;
             reader.rewind().map_err(|e| e.to_string())?;
@@ -115,6 +121,7 @@ mod access {
             } else {
                 crate::reader::metadata_from_reader(reader, path, options, false)?
             };
+            crate::reader::validate_image_options(&metadata.summary, options)?;
             if metadata.summary.axes.len() != 2 { return Err("Header-only tiles require a two-dimensional image".into()); }
             let info = metadata.info;
             if info.width == 0 || info.height == 0 || info.width > u32::MAX as usize || info.height > u32::MAX as usize {
@@ -130,13 +137,65 @@ mod access {
     }
 
     pub fn source_version(path: &Path) -> Result<String, String> {
-        let metadata = path.metadata().map_err(|e|e.to_string())?;
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        source_version_file(&file)
+    }
+
+    /// Opaque version of the same file object used by the reader.
+    #[cfg(not(windows))]
+    pub fn source_version_file(file: &File) -> Result<String, String> {
+        let metadata = file.metadata().map_err(|e|e.to_string())?;
         let modified = metadata.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_nanos()).unwrap_or(0);
         #[cfg(unix)] {
             use std::os::unix::fs::MetadataExt;
             Ok(format!("{}-{modified}-{}-{}-{}-{}",metadata.len(),metadata.dev(),metadata.ino(),metadata.ctime(),metadata.ctime_nsec()))
         }
         #[cfg(not(unix))] { Ok(format!("{}-{modified}",metadata.len())) }
+    }
+
+    #[cfg(windows)]
+    pub fn source_version_file(file: &File) -> Result<String, String> {
+        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            attributes: u32,
+            creation_time: FileTime,
+            last_access_time: FileTime,
+            last_write_time: FileTime,
+            volume_serial_number: u32,
+            file_size_high: u32,
+            file_size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                file: *mut core::ffi::c_void,
+                information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+
+        let mut information = MaybeUninit::uninit();
+        // The borrowed file keeps the handle valid. Win32 initializes the output on success.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let information = unsafe { information.assume_init() };
+        let size = (u64::from(information.file_size_high) << 32) | u64::from(information.file_size_low);
+        let modified = (u64::from(information.last_write_time.high) << 32)
+            | u64::from(information.last_write_time.low);
+        Ok(format!("{size}-{modified}-{}-{}-{}",
+            information.volume_serial_number, information.file_index_high, information.file_index_low))
     }
 
     fn empty_pixels(bitpix: i32, capacity: usize) -> Result<RawPixels, String> {
@@ -176,15 +235,19 @@ mod access {
     /// Read only sampled rows/columns for a display tile; no original full-plane allocation.
     /// 显示采用明确的最近邻采样；测量从原分辨率单独读取，不能使用这些样本替代。
     pub fn read_tile(path: &Path, plane: &Plane, level: u8, tx: usize, ty: usize) -> Result<FitsImage,String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        read_tile_file(&file, plane, level, tx, ty)
+    }
+
+    pub fn read_tile_file(file: &File, plane: &Plane, level: u8, tx: usize, ty: usize) -> Result<FitsImage,String> {
+        let mut reader = BufReader::new(file);
         if plane.compression=="tile"{
-            let mut reader=BufReader::new(std::fs::File::open(path).map_err(|e|e.to_string())?);
             return crate::reader::compressed_tile(&mut reader,plane.info.clone(),plane.data_start,plane.data_size,level,tx,ty);
         }
         if plane.compression != "none" { return Err("Compressed data needs the prepared reader".into()); }
         let (x,y,width,height,step) = tile_bounds(&plane.info,level,tx,ty)?;
         let unit = (plane.info.bitpix.unsigned_abs()/8) as usize;
         let mut pixels = empty_pixels(plane.info.bitpix,width*height)?;
-        let mut reader = BufReader::new(std::fs::File::open(path).map_err(|e|e.to_string())?);
         let first_x = x.saturating_add(step/2).min(plane.info.width-1);
         let last_x = x.saturating_add((width-1)*step).saturating_add(step/2).min(plane.info.width-1);
         let row_bytes = (last_x-first_x+1).checked_mul(unit).ok_or("Tile row overflow")?;
@@ -212,7 +275,14 @@ mod access {
         }
         let mut info = plane.info.clone();
         info.width = width; info.height = height;
-        info.header.clear();info.hdus.clear();info.path.clear();
+        if info.bitpix == 64 && info.bscale.abs().max(info.bzero.abs()) >= crate::F64_INTEGER_LIMIT {
+            info.header = info.header.lines()
+                .filter(|line| line.starts_with("BSCALE  =") || line.starts_with("BZERO   ="))
+                .collect::<Vec<_>>().join("\n");
+        } else {
+            info.header.clear();
+        }
+        info.hdus.clear();info.path.clear();
         Ok(FitsImage {info,pixels,spectrum:None})
     }
 
@@ -252,7 +322,7 @@ mod access {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "offline"))]
-pub use access::{inspect,prepared_path,read_pixel,read_tile,sample_decoded,source_version,tile_bounds,Plane};
+pub use access::{inspect,inspect_file,prepared_path,read_pixel,read_tile,read_tile_file,sample_decoded,source_version,source_version_file,tile_bounds,Plane};
 
 #[cfg(test)]
 #[path="remote_tests.rs"]
@@ -261,6 +331,27 @@ mod reader_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn source_version_distinguishes_same_size_and_mtime_replacement() {
+        use std::fs::{self, File, FileTimes};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.fits");
+        let replacement = root.path().join("replacement.fits");
+        fs::write(&source, b"aaaa").unwrap();
+        fs::write(&replacement, b"bbbb").unwrap();
+        let opened = File::open(&source).unwrap();
+        let modified = opened.metadata().unwrap().modified().unwrap();
+        File::options().write(true).open(&replacement).unwrap()
+            .set_times(FileTimes::new().set_modified(modified)).unwrap();
+        let before = source_version_file(&opened).unwrap();
+        assert_eq!(source_version(&source).unwrap(), before);
+        fs::rename(&replacement, &source).unwrap();
+        assert_eq!(source.metadata().unwrap().modified().unwrap(), modified);
+        assert_ne!(source_version(&source).unwrap(), source_version_file(&opened).unwrap());
+        assert_ne!(source_version(&source).unwrap(), before);
+    }
     fn info()->ImageInfo {ImageInfo{path:"metadata.fits".into(),hdu:0,width:1024,height:1024,bitpix:-32,bscale:1.,bzero:0.,blank:None,hdus:vec![],header:String::new(),spectrum:None}}
     #[test] fn packet_threshold_uses_decoded_arrays(){let mut value=info();assert!(packet_bytes(&value).unwrap()<FULL_TRANSFER_BYTES);value.width=4096;value.height=4096;assert!(packet_bytes(&value).unwrap()>FULL_TRANSFER_BYTES);}
     #[test] fn remote_placeholder_never_fakes_original_pixels(){let image=FitsImage{info:info(),pixels:RawPixels::Unavailable,spectrum:None};assert!(image.physical(0).is_none());assert_eq!(image.pixels.raw_string(0),"unavailable");assert!(image.to_packet().is_err());}

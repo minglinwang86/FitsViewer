@@ -1,11 +1,20 @@
 """Shared bounded VO/TAP transport for Gaia and PRO. / 共用有界 TAP 传输。"""
 from pathlib import Path
-import io,math,time,urllib.parse,urllib.request,uuid
+import io,math,re,time,urllib.parse,urllib.request,uuid
 from fitsviewer_science import require,clean,MAX_INPUT,MAX_TABLE
 def http_url(value):
     parsed=urllib.parse.urlsplit(value)
     if parsed.scheme not in ['http','https'] or not parsed.hostname or parsed.username or parsed.password:raise ValueError('Use an HTTP(S) service URL without embedded credentials')
     return value
+
+def collection_condition(collection,allowed):
+    """Build an ObsCore predicate from a preset's collection whitelist."""
+    if collection is None or collection=='':
+        return ''
+    if (not isinstance(collection,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',collection)
+        or collection not in allowed):
+        raise ValueError('Choose a supported TAP collection from the archive preset')
+    return f" AND obs_collection = '{collection}'"
 
 def query(worker,params):
     require('astropy')

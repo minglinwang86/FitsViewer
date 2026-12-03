@@ -6,6 +6,7 @@ from .settings import load_settings, save_settings
 
 
 def status():
+    """Report the Jupyter preference and the host build's desktop status."""
     return {"jupyter_default": load_settings()["default_viewer"], "desktop": desktop.details()}
 
 

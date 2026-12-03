@@ -47,6 +47,44 @@ fn typed_roi_and_original_pixels_match_complete_reader(){
 }
 
 #[test]
+fn bitpix64_scales_in_the_integer_domain_in_images_packets_and_tiles() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("int64.fits");
+    for (scale, zero, expected) in [
+        ("1", "9223372036854775808", [1., 2.]),
+        ("2", "1.8446744073709551615D19", [1., 3.]),
+    ] {
+        let blank = i64::MIN.to_string();
+        let header = [
+            card("SIMPLE", "T"), card("BITPIX", "64"), card("NAXIS", "2"),
+            card("NAXIS1", "3"), card("NAXIS2", "1"), card("BSCALE", scale),
+            card("BZERO", zero), card("BLANK", &blank), format!("{:<80}", "END"),
+        ].concat();
+        let mut bytes = header.into_bytes();
+        bytes.resize(2880, b' ');
+        for raw in [i64::MIN, i64::MIN + 1, i64::MIN + 2] {
+            bytes.extend(raw.to_be_bytes());
+        }
+        bytes.resize(5760, 0);
+        fs::write(&path, bytes).unwrap();
+
+        let full = crate::load_file(&path, None).unwrap();
+        let plane = inspect(&path, LoadOptions::default()).unwrap();
+        let tile = read_tile(&path, &plane, 0, 0, 0).unwrap();
+        let full_packet = FitsImage::from_packet(&full.to_packet().unwrap()).unwrap();
+        let tile_packet = FitsImage::from_packet(&tile.to_packet().unwrap()).unwrap();
+        for image in [full, full_packet, tile, tile_packet] {
+            assert_eq!(image.pixels.raw_string(1), (i64::MIN + 1).to_string());
+            assert_eq!(image.physical(0), None);
+            assert_eq!(image.physical(1), Some(expected[0]));
+            assert_eq!(image.physical(2), Some(expected[1]));
+        }
+        let pixel = read_pixel(&path, &plane, 1, 0).unwrap();
+        assert_eq!(pixel["value"].as_f64(), Some(expected[0]));
+    }
+}
+
+#[test]
 fn gzip_prefix_is_bounded_and_source_revision_changes(){
     let directory=tempfile::tempdir().unwrap();let path=directory.path().join("base.fits");fixture(&path,-32,17,19,false);
     let compressed=directory.path().join("base.fits.gz");let mut encoder=flate2::write::GzEncoder::new(fs::File::create(&compressed).unwrap(),flate2::Compression::fast());encoder.write_all(&fs::read(&path).unwrap()).unwrap();encoder.finish().unwrap();

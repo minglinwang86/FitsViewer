@@ -61,9 +61,14 @@ requirement = str(args.wheel) + ('[jupyter]' if args.with_jupyter else '')
 run([*command,requirement])
 # A fresh subprocess sees newly installed package files without import caches.
 # 使用新的解释器进程读取新安装的模块，避免复用安装前的导入缓存。
+if not args.with_jupyter:
+    run([sys.executable,'-c','from fitsviewer.server import require_proxy; require_proxy()'])
 for name in ['fitsviewer','jupyter_server_proxy']:
     run([sys.executable,'-m','jupyter','server','extension','enable','--py',name,'--sys-prefix'])
 run([sys.executable,'-m','jupyter','labextension','enable','fitsviewer','fitsviewer:viewer','--level=sys_prefix'])
+code=("from fitsviewer.install import jupyter_binding; binding=jupyter_binding(); "
+      "raise SystemExit(0 if binding['enabled'] else 'JupyterLab binding is unavailable. ' + ' '.join(binding['reasons']))")
+run([sys.executable,'-c',code])
 code="from fitsviewer.settings import save_settings; save_settings({'default_viewer': "+str(args.default_viewer=='yes')+"})"
 run([sys.executable,'-c',code])
 installed=metadata.version('fitsviewer')

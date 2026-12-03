@@ -47,7 +47,10 @@ pub fn unit_factor(unit:&str)->Option<f64>{match unit.trim().to_lowercase().as_s
     "angstrom"|"angstroms"|"å"|"aa"|"a"=>Some(1.),"nm"|"nanometer"|"nanometers"=>Some(10.),
     "um"|"µm"|"μm"|"micron"|"microns"=>Some(10000.),_=>None,
 }}
+/// Core axis classification wins; legacy label/unit checks cover older payloads without it.
+/// 优先采用核心解析的轴类型；无 axis_kind 的旧数据仍按标签与单位兜底拦截。
 pub fn sample_axis(meta:&SpectrumMeta)->bool{
+    if matches!(meta.axis_kind.as_str(),"frequency"|"velocity"|"energy"|"wavenumber"|"sample"){return true;}
     let label=meta.x_label.trim().to_lowercase();let unit=meta.x_unit.trim().to_lowercase();
     ["sample","pixel","index","frequency","velocity","energy"].iter().any(|name|label.contains(name))
         || unit.ends_with("hz") || ["pixel","pix","index","s","sec","km/s","m/s","ev","kev"].contains(&unit.as_str())
@@ -71,7 +74,7 @@ pub struct Controls {
     pub manual_unit:bool,
     pub tolerance:f64,pub candidates:Vec<Value>,pub candidates_source:String,
     pub show_candidates:bool,
-    blocked:bool,method:String,sigma:f64,window:usize,message:String,
+    blocked:bool,method:String,sigma:f64,window:usize,message:String,active_tab:u8,
 }
 impl Controls {
     pub fn source(image:&FitsImage)->String{
@@ -82,7 +85,7 @@ impl Controls {
         let meta=image.info.spectrum.as_ref().unwrap();
         let unit=match unit_factor(&meta.x_unit){Some(1.)=>"Angstrom",Some(10.)=>"nm",Some(_)=>"um",None=>"Select unit"}.into();
         Self{source:Self::source(image),redshift:0.,width:1.,unit,air:false,visible:vec![false;LINES.len()],manual_unit:false,tolerance:5.,
-            candidates:vec![],candidates_source:String::new(),show_candidates:true,blocked:sample_axis(meta),method:"derivative".into(),sigma:5.,window:101,message:String::new()}
+            candidates:vec![],candidates_source:String::new(),show_candidates:true,blocked:sample_axis(meta),method:"derivative".into(),sigma:5.,window:101,message:String::new(),active_tab:0}
     }
     pub fn configure(&mut self,params:&Value)->Result<(),String>{
         let mut next=self.clone();
@@ -136,13 +139,32 @@ impl Controls {
             "error_column":meta.error_column,"error_hdu":meta.error_hdu,"error_kind":meta.source_error_kind().as_str(),"no_error":!meta.has_error(),"unit":self.unit,"air":self.air,
             "method":self.method,"sigma":self.sigma,"continuum_window":self.window,"source":self.source}))
     }
+    /// Shared spectral coordinate context (unit · z · air/vacuum): one compact chip, click to edit inline.
+    /// Used by both the line page and the analysis display page; `Controls` stays the single source of truth.
+    /// 共享光谱坐标上下文紧凑芯片条：谱线页与分析显示页共用；单位/空气切换时清空旧候选。
+    pub fn context_bar(&mut self,ui:&mut egui::Ui){
+        let previous_unit=self.unit.clone();let previous_air=self.air;let previous_z=self.redshift;
+        let id=ui.make_persistent_id("spectral-context-bar");let mut open=ui.data_mut(|data|*data.get_temp_mut_or(id,false));
+        let unset=unit_factor(&self.unit).is_none();
+        let chip=format!("{} · z={:.5} · {}",t(&self.unit),self.redshift,t(if self.air{"air"}else{"vacuum"}));
+        let text=if unset{egui::RichText::new(chip).color(ui.visuals().warn_fg_color)}else{egui::RichText::new(chip)};
+        if ui.add(egui::Button::new(text).small()).on_hover_text(t("Spectral coordinate context: wavelength unit, redshift z and air/vacuum")).clicked(){open=!open;ui.data_mut(|data|data.insert_temp(id,open));}
+        if open{ui.group(|ui|{
+            ui.horizontal_wrapped(|ui|{ui.label(t("Wavelength unit"));for name in ["Angstrom","nm","um"]{ui.selectable_value(&mut self.unit,name.into(),t(name));}});
+            ui.horizontal(|ui|{ui.label(t("Redshift z"));ui.add(egui::DragValue::new(&mut self.redshift).range(-0.999..=20.).speed(0.00001).max_decimals(7));});
+            ui.checkbox(&mut self.air,t("Observed axis is air wavelength"));
+        });}
+        if self.validate().is_err(){self.redshift=previous_z;self.message="Redshift must be finite and -1 < z <= 20".into();}
+        if previous_unit!=self.unit{self.manual_unit=true;}
+        if previous_unit!=self.unit || previous_air!=self.air{self.candidates.clear();self.candidates_source.clear();}
+    }
     pub fn ui(&mut self,ui:&mut egui::Ui,busy:bool)->bool{
-        let previous_unit=self.unit.clone();let previous_air=self.air;
         if self.blocked{ui.label(t("Sample indices or non-wavelength axes cannot be matched."));return false;}
+        self.context_bar(ui);
+        ui.separator();
         ui.horizontal(|ui|{
-            ui.label(t("Wavelength unit"));egui::ComboBox::from_id_salt("spectral-unit").selected_text(t(&self.unit)).show_ui(ui,|ui|{
-                for name in ["Select unit","Angstrom","nm","um"]{ui.selectable_value(&mut self.unit,name.into(),t(name));}
-            });
+            if crate::ui_style::ghost_toggle(ui,self.active_tab==0,t("Candidate features (Specutils)")).clicked(){self.active_tab=0;}
+            if crate::ui_style::ghost_toggle(ui,self.active_tab==1,t("Spectral reference lines")).clicked(){self.active_tab=1;}
             crate::pro::information(ui,"spectral-line-info",|ui|{
                 ui.label(t("SDSS reference wavelengths: vacuum Angstrom; blends are reference features."));
                 ui.hyperlink_to(t("Reference table"),"https://classic.sdss.org/dr7/algorithms/linestable.php");
@@ -151,44 +173,44 @@ impl Controls {
                 ui.label(t("Matching tolerance is independent of marker width; broad features need specialist fitting."));
             });
         });
-        ui.checkbox(&mut self.air,t("Observed axis is air wavelength"));
-        if previous_unit!=self.unit{self.manual_unit=true;}
-        if previous_unit!=self.unit || previous_air!=self.air{self.candidates.clear();self.candidates_source.clear();}
-        let previous=self.redshift;
-        ui.add(egui::Slider::new(&mut self.redshift,-0.01..=5.).clamping(egui::SliderClamping::Never).show_value(false).text(t("Redshift z")));
-        ui.horizontal(|ui|{ui.label(t("Fine z"));ui.add(egui::DragValue::new(&mut self.redshift).speed(0.00001).max_decimals(7));});
-        if self.validate().is_err(){self.redshift=previous;self.message="Redshift must be finite and -1 < z <= 20".into();}
-        ui.add(egui::Slider::new(&mut self.width,0.5..=5.).text(t("Marker width (px)")));
-        ui.horizontal(|ui|{
-            if ui.small_button(t("Show all")).clicked(){self.visible.fill(true);}
-            if ui.small_button(t("Hide all")).clicked(){self.visible.fill(false);}
-        });
-        ui.horizontal_wrapped(|ui|{for (label,indices) in GROUPS{
-            let all=indices.iter().all(|&i|self.visible[i]);
-            if ui.selectable_label(all,t(label)).clicked(){for &index in *indices{self.visible[index]=!all;}}
-        }});
-        egui::ScrollArea::vertical().id_salt("reference-line-list").max_height(160.).show(ui,|ui|{
-            for (index,line) in LINES.iter().enumerate(){ui.checkbox(&mut self.visible[index],format!("{}  {:.3}",line.name,line.vacuum));}
-        });
-        ui.separator();
-        ui.label(t("Candidate features (Specutils)"));
-        ui.checkbox(&mut self.show_candidates,t("Show candidate ticks (green)"));
-        ui.horizontal(|ui|{
-            egui::ComboBox::from_id_salt("spectral-method").selected_text(t(if self.method=="threshold"{"Threshold method"}else{"Derivative method"})).show_ui(ui,|ui|{
-                for (method,label) in [("derivative","Derivative method"),("threshold","Threshold method")]{ui.selectable_value(&mut self.method,method.into(),t(label));}
+        ui.add_space(2.);
+        let _=busy;
+        if self.active_tab==0 {
+            ui.checkbox(&mut self.show_candidates,t("Show candidate ticks (green)"));
+            ui.horizontal(|ui|{
+                egui::ComboBox::from_id_salt("spectral-method").selected_text(t(if self.method=="threshold"{"Threshold method"}else{"Derivative method"})).show_ui(ui,|ui|{
+                    for (method,label) in [("derivative","Derivative method"),("threshold","Threshold method")]{ui.selectable_value(&mut self.method,method.into(),t(label));}
+                });
+                ui.label(t("Noise factor"));ui.add(egui::DragValue::new(&mut self.sigma).range(1. ..=30.).speed(0.1));
             });
-            ui.label(t("Noise factor"));ui.add(egui::DragValue::new(&mut self.sigma).range(1. ..=30.).speed(0.1));
-        });
-        ui.horizontal(|ui|{ui.label(t("Continuum window (samples)"));ui.add(egui::DragValue::new(&mut self.window).range(5..=1001).speed(2));});
-        let run=ui.add_enabled(self.ready() && !busy,egui::Button::new(t("Find candidate emission / absorption"))).clicked();
-        ui.horizontal(|ui|{ui.label(t("Match tolerance (Angstrom)"));ui.add(egui::DragValue::new(&mut self.tolerance).range(0.01..=1000.).speed(0.1));});
-        if !self.message.is_empty(){ui.label(t(&self.message));}
-        for candidate in self.candidates.iter().take(64){
-            let Some(center)=candidate["center_angstrom"].as_f64() else{continue;};
-            let matches=self.matches(center).into_iter().take(4).map(|(name,delta)|format!("{name} ({delta:+.2})")).collect::<Vec<_>>().join(", ");
-            ui.label(format!("{center:.3} A · {} · {}",t(candidate["kind"].as_str().unwrap_or("feature")),if matches.is_empty(){t("No reference within tolerance")}else{&matches}));
+            ui.horizontal(|ui|{ui.label(t("Continuum window (samples)"));ui.add(egui::DragValue::new(&mut self.window).range(5..=1001).speed(2));});
+            ui.horizontal(|ui|{ui.label(t("Match tolerance (Angstrom)"));ui.add(egui::DragValue::new(&mut self.tolerance).range(0.01..=1000.).speed(0.1));});
+            if !self.message.is_empty(){ui.colored_label(ui.visuals().warn_fg_color,t(&self.message));}
+            if !self.candidates.is_empty(){
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt("candidate-feature-list").max_height(220.).show(ui,|ui|{
+                    for candidate in self.candidates.iter().take(64){
+                        let Some(center)=candidate["center_angstrom"].as_f64() else{continue;};
+                        let matches=self.matches(center).into_iter().take(4).map(|(name,delta)|format!("{name} ({delta:+.2})")).collect::<Vec<_>>().join(", ");
+                        ui.label(format!("{center:.3} A · {} · {}",t(candidate["kind"].as_str().unwrap_or("feature")),if matches.is_empty(){t("No reference within tolerance")}else{&matches}));
+                    }
+                });
+            }
+        } else {
+            ui.add(egui::Slider::new(&mut self.width,0.5..=5.).text(t("Marker width (px)")));
+            ui.horizontal(|ui|{
+                if ui.small_button(t("Show all")).clicked(){self.visible.fill(true);}
+                if ui.small_button(t("Hide all")).clicked(){self.visible.fill(false);}
+            });
+            ui.horizontal_wrapped(|ui|{for (label,indices) in GROUPS{
+                let all=indices.iter().all(|&i|self.visible[i]);
+                if ui.selectable_label(all,t(label)).clicked(){for &index in *indices{self.visible[index]=!all;}}
+            }});
+            egui::ScrollArea::vertical().id_salt("reference-line-list").max_height(220.).show(ui,|ui|{
+                for (index,line) in LINES.iter().enumerate(){ui.checkbox(&mut self.visible[index],format!("{}  {:.3}",line.name,line.vacuum));}
+            });
         }
-        run
+        false
     }
     pub fn plotted_candidates(&self)->Vec<&Value>{
         if !self.ready() || !self.show_candidates{return vec![];}
@@ -244,12 +266,20 @@ mod tests{
         for z in [f64::NAN,f64::INFINITY,-1.,-2.,21.]{assert!(observed(5008.,z,false).is_none());}
         assert!(observed(1215.24,0.,true).is_none());assert_eq!(unit_factor("nm"),Some(10.));assert_eq!(unit_factor("um"),Some(10000.));assert_eq!(unit_factor("pixel"),None);
     }
+    #[test]fn core_axis_kind_blocks_non_wavelength_axes_without_units(){
+        let meta=|kind:&str,label:&str,unit:&str|SpectrumMeta{x_label:label.into(),x_unit:unit.into(),y_label:"Flux".into(),y_unit:String::new(),columns:vec![],x_column:0,y_column:1,error_column:None,error_hdu:None,uncertainty_kind:String::new(),note:String::new(),axis_kind:kind.into()};
+        // CTYPE1=FREQ / VRAD without CUNIT1: the label/unit alone look harmless.
+        for kind in ["frequency","velocity","energy","wavenumber","sample"]{assert!(sample_axis(&meta(kind,"Spectral axis","")),"{kind}");}
+        assert!(!sample_axis(&meta("wavelength","Wavelength","Angstrom")));assert!(!sample_axis(&meta("","Wavelength","Angstrom")));
+        // Older payloads without axis_kind keep the legacy label/unit guard.
+        assert!(sample_axis(&meta("","Frequency","GHz")));assert!(sample_axis(&meta("","Pixel index","")));assert!(sample_axis(&meta("wavelength","Sample","pixel")));
+    }
     #[test]fn groups_include_both_components_and_triplet(){
         for (_,indices) in GROUPS{for &index in *indices{assert!(index<LINES.len());}}
         assert_eq!(GROUPS[1].1.len(),2);assert_eq!(GROUPS.last().unwrap().1.len(),3);
     }
     fn controls()->Controls{Controls{source:"test".into(),redshift:0.,width:1.,unit:"Angstrom".into(),air:false,visible:vec![false;LINES.len()],manual_unit:false,tolerance:1.,
-        candidates:vec![],candidates_source:String::new(),show_candidates:true,blocked:false,method:"derivative".into(),sigma:5.,window:101,message:String::new()}}
+        candidates:vec![],candidates_source:String::new(),show_candidates:true,blocked:false,method:"derivative".into(),sigma:5.,window:101,message:String::new(),active_tab:0}}
     #[test]fn candidate_matching_uses_redshift_and_not_marker_width(){
         let mut lines=controls();lines.configure(&json!({"redshift":0.1,"line_width":5.,"tolerance":0.2})).unwrap();
         let center=5008.240*1.1;assert_eq!(lines.matches(center)[0].0,"[O III] 5008");assert!(lines.matches(center+0.3).is_empty());

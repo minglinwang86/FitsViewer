@@ -4,7 +4,7 @@ use crate::{AppState,OpenRequest,authorize,private_only,resolve,browser_token};
 use axum::{extract::{Query,State},http::{HeaderMap,StatusCode},response::{IntoResponse,Response},Json};
 use serde::Deserialize;
 use serde_json::{json,Value};
-use std::{collections::VecDeque,path::Path,time::{Duration,Instant}};
+use std::{collections::VecDeque,fs::File,time::{Duration,Instant}};
 
 fn terminal(status:&str)->bool{matches!(status,"completed"|"cancelled"|"expired"|"failed")}
 struct Session {
@@ -42,7 +42,9 @@ fn allowed(state:&AppState,headers:&HeaderMap)->Result<(),Response>{
 fn refresh_source(value:&mut Value){
     if terminal(value["status"].as_str().unwrap_or("")){return;}
     let path=value["path"].as_str().unwrap_or("");
-    if fitsviewer_core::remote::source_version(Path::new(path)).ok().as_deref()!=value["identity"].as_str(){
+    let version = File::open(path).ok()
+        .and_then(|file| fitsviewer_core::remote::source_version_file(&file).ok());
+    if version.is_none() || version.as_deref()!=value["identity"].as_str(){
         value["status"]=json!("failed");value["error"]=json!("Source image changed; start manual selection again");
     }
 }

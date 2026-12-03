@@ -87,7 +87,8 @@ class IconIntegration(unittest.TestCase):
             raise AssertionError("Launcher configuration must not start a process")
         namespace = {"resources": lambda: (ROOT, ROOT / "bin/fitsviewer", ROOT / "web"),
                      "_command": no_launch, "process_environment": no_launch,
-                     "load_settings": lambda: {"proxy_port": 0}}
+                     "load_settings": lambda: {"proxy_port": 0},
+                     "require_proxy": lambda: None, "secrets": __import__("secrets")}
         exec(compile(ast.Module(body=[setup], type_ignores=[]), "setup_server", "exec"), namespace)
         config = namespace["setup_server"]()
         self.assertFalse(config["launcher_entry"]["enabled"])

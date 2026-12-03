@@ -136,26 +136,30 @@ def reference_sky(table,header,params):
     return sky,note
 
 
-def detected_points(worker, image, params):
+def detected_points(worker, image, params, *, diagnostics=None):
     import numpy as np
-    from fitsviewer_detection import detect_stars
-    path, hdu, header, data = image
-
-    class CachedImage:
-        def image(self, _params, data=False):
-            return path, hdu, header, image[3] if data else None
+    from fitsviewer_detection import EmptyDetectionRegion, detect_stars, load_mask
+    data = image[3]
+    checkpoint(params)
+    mask = load_mask(worker, params, data.shape)
 
     sources = []
+    skipped_empty_tiles = 0
     # Bounded overlapping tiles avoid resampling narrow stellar PSFs.
     # 有限大小的重叠分块保留原像素，避免下采样窄星点。
     for y in range(0, data.shape[0], 1952):
         for x in range(0, data.shape[1], 1952):
             checkpoint(params)
             roi = [max(0, x - 16), max(0, y - 16), min(data.shape[1], x + 1968), min(data.shape[0], y + 1968)]
-            result = detect_stars(CachedImage(), dict(params, roi=roi, limit=100,
-                                                       threshold_sigma=params.get('threshold_sigma', 6.),
-                                                       fwhm=params.get('fwhm', 3.)))
+            options = dict(params, roi=roi, limit=100, threshold_sigma=params.get('threshold_sigma', 6.))
+            try:
+                result = detect_stars(worker, options, image=image, mask=mask)
+            except EmptyDetectionRegion:
+                skipped_empty_tiles += 1
+                continue
             sources.extend(result['sources'])
+    if diagnostics is not None:
+        diagnostics['skipped_empty_tiles'] = skipped_empty_tiles
     sources.sort(key=lambda source: source.get('peak', source.get('flux', 0)), reverse=True)
     selected = []
     for source in sources:
@@ -205,7 +209,8 @@ def solve(worker, params):
     targets = np.column_stack((x[finite], y[finite]))
     if len(targets) < 8:
         raise ValueError('Gaia references do not overlap the supplied pointing/scale')
-    sources = detected_points(worker, image, params)
+    diagnostics = {'skipped_empty_tiles': 0}
+    sources = detected_points(worker, image, params, diagnostics=diagnostics)
     tree = cKDTree(targets)
     distance, index = tree.query(sources)
     tolerance = float(params.get('match_radius_pixels', 8.))
@@ -241,27 +246,34 @@ def solve(worker, params):
     holdout = np.zeros(len(pairs), dtype=bool)
     holdout[order[:max(3, len(pairs) // 4)]] = True
     keep = ~holdout
-    fitted = None
-    for _ in range(4):
+    def fit_selected_stars(keep):
         checkpoint(params)
-        if keep.sum() < 6:
+        if np.count_nonzero(keep) < 6:
             raise ValueError('Too few unambiguous stars remain after residual rejection')
         # Astropy 7/8 implementation is verified with zero-based detector samples.
         # 用独立解析真值核对过像素原点，不能在此再加 1。
         fitted = fit_wcs_from_points((pixel[keep, 0], pixel[keep, 1]), reference[keep], projection='TAN')
         checkpoint(params)
         residual = pixel_to_skycoord(pixel[:, 0], pixel[:, 1], fitted, origin=0).separation(reference).arcsec
+        return fitted, residual
+
+    for _ in range(4):
+        fitted, residual = fit_selected_stars(keep)
         median = np.median(residual[keep])
         mad = np.median(np.abs(residual[keep] - median)) * 1.4826
         new = (~holdout) & (residual <= max(maximum, median + 4 * mad))
         if np.array_equal(new, keep):
             break
         keep = new
+    else:
+        fitted, residual = fit_selected_stars(keep)
     rms = float(np.sqrt(np.mean(residual[keep] ** 2)))
     validation_rms = float(np.sqrt(np.mean(residual[holdout] ** 2)))
-    if rms > maximum or validation_rms > maximum or np.max(residual[holdout]) > maximum * 2:
+    validation_max = float(np.max(residual[holdout]))
+    if (not all(math.isfinite(value) for value in (rms, validation_rms, validation_max))
+        or rms > maximum or validation_rms > maximum or validation_max > maximum * 2):
         raise ValueError(f'Gaia calibration rejected: fit RMS {rms:.3f}, holdout RMS {validation_rms:.3f} '
-                         f'(limit {maximum:.3f}), holdout max {float(np.max(residual[holdout])):.3f} '
+                         f'(limit {maximum:.3f}), holdout max {validation_max:.3f} '
                          f'(limit {maximum * 2:.3f}) arcsec')
     solved_center = pixel_to_skycoord((width - 1) / 2, (height - 1) / 2, fitted, origin=0)
     if solved_center.separation(center).deg > radius:
@@ -278,7 +290,7 @@ def solve(worker, params):
               'fit_stars': int(keep.sum()), 'validation_stars': int(holdout.sum()), 'rms_arcsec': rms,
               'validation_rms_arcsec': validation_rms, 'solution_header': solution.tostring(sep='\n'),
               'center_j2000': {'ra_deg': float(j2000.ra.deg), 'dec_deg': float(j2000.dec.deg), 'sexagesimal': j2000.to_string('hmsdms', precision=3)},
-              'matches': matches, 'method': method, 'coordinate_origin': 0, 'epoch_note': epoch_note,
+              'matches': matches, 'method': method, 'coordinate_origin': 0, 'epoch_note': epoch_note, 'diagnostics': diagnostics,
               'original_file_modified': False, 'distortion_model': 'TAN; validation covers the matched field, no arbitrary distortion is inferred'}
     if catalogue_artifact:
         result['reference_artifact'] = catalogue_artifact

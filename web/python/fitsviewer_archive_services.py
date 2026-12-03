@@ -2,10 +2,10 @@
 
 巡天覆盖不等于独立曝光；只查询元数据，DataLink 需先解析并选择具体产品。
 """
-import io,json,math,re,urllib.parse,uuid
+import io,json,math,re,time,urllib.parse,uuid
 from fitsviewer_science import require,clean,MAX_TABLE
-from fitsviewer_tap import http_url,query
-from fitsviewer_network import fetch_bytes,parse_votable,ServiceError,read_table,file_capability_request
+from fitsviewer_tap import collection_condition,http_url,query
+from fitsviewer_network import bounded_timeout,fetch_bytes,parse_votable,ServiceError,read_table,file_capability_request
 from fitsviewer_catalogue_services import CDS_PRESETS,CATALOGUE_PRESETS
 
 ARCHIVE_PRESETS=[
@@ -163,7 +163,7 @@ def product_rows(table,preset):
                          'footprint':cell(row,'s_region','footprint'),'access_url':url,'access_format':mime,
                          'estimated_bytes':int(round(estimate)) if estimate is not None else None,'original_size_unit':size_unit,'download_kind':kind,
                          'format_note':'DataLink endpoint path; provider MIME metadata is missing or malformed' if datalink and 'datalink' not in mime.lower() else None,
-                         'observation_id':cell(row,'obsid','parent_obsid'),
+                         'observation_id':cell(row,'parent_obsid','obsid'),
                          'product_query_available':preset['id']=='mast' and 'productfilename' not in names,
                          'coverage':'requested_center_in_footprint' if preset.get('center_coverage') else 'service_spatial_query',
                          'semantics':str(cell(row,'product_type','dataproduct_subtype','prodtype','productType') or preset['product_scope']),
@@ -181,7 +181,10 @@ def mast_search(worker,params,preset,ra,dec,radius,maximum):
     import numpy as np
     from astropy.table import Table,MaskedColumn
     identifier=params.get('observation_id')
-    if identifier is not None and (not str(identifier).isdigit() or len(str(identifier))>24):raise ValueError('MAST observation product identifier must contain digits')
+    listing=identifier is not None
+    if listing:
+        identifier=str(identifier)
+        if not re.fullmatch(r'[0-9]{1,24}',identifier):raise ValueError('MAST observation product identifier must contain digits')
     payload={'service':'Mast.Caom.Products' if identifier is not None else 'Mast.Caom.Cone',
              'params':{'obsid':str(identifier)} if identifier is not None else {'ra':ra,'dec':dec,'radius':radius},
              'format':'json','pagesize':maximum,'page':1}
@@ -190,30 +193,61 @@ def mast_search(worker,params,preset,ra,dec,radius,maximum):
         if not isinstance(collection,str) or not 1<=len(collection)<=64:raise ValueError('Choose a mission/collection name up to 64 characters')
         payload.update(service='Mast.Caom.Filtered.Position',params={'columns':'*','filters':[{'paramName':'obs_collection','values':[collection]}],
                                                                   'position':f'{ra:.12f}, {dec:.12f}, {radius:.12f}'})
-    url=preset['urls'][0];body,transport=fetch_bytes(url,data={'request':json.dumps(payload)},cancel=params.get('_cancel'),timeout=params.get('timeout',60))
-    try:response=json.loads(body.decode(transport.get('encoding') or 'utf-8-sig'))
-    except (ValueError,UnicodeError) as error:raise ServiceError('MAST CAOM did not return JSON','protocol',url) from error
-    if not isinstance(response,dict) or response.get('status')!='COMPLETE':raise ServiceError('MAST CAOM query did not complete: '+str(response.get('msg',response.get('status')))[:1000],'service',url)
-    records=response.get('data');fields=response.get('fields')
-    if not isinstance(records,list) or not isinstance(fields,list) or any(not isinstance(row,dict) for row in records):raise ServiceError('MAST CAOM response has an unexpected record structure','protocol',url)
+    url=preset['urls'][0]
+    deadline=time.monotonic()+bounded_timeout(params.get('timeout',60))
+    records=[];reported=0;remaining_bytes=MAX_TABLE
+    while True:
+        worker.check_cancelled()
+        remaining_time=deadline-time.monotonic()
+        if remaining_time<=0:raise ServiceError('MAST CAOM listing timed out','timeout',url)
+        if remaining_bytes<=0:raise ServiceError('MAST CAOM response exceeds 64 MiB','limit',url)
+        body,transport=fetch_bytes(url,data={'request':json.dumps(payload)},cancel=params.get('_cancel'),timeout=remaining_time,maximum=remaining_bytes)
+        remaining_bytes-=len(body)
+        try:response=json.loads(body.decode(transport.get('encoding') or 'utf-8-sig'))
+        except (ValueError,UnicodeError) as error:raise ServiceError('MAST CAOM did not return JSON','protocol',url) from error
+        if not isinstance(response,dict):raise ServiceError('MAST CAOM response must be an object','protocol',url)
+        if response.get('status')!='COMPLETE':raise ServiceError('MAST CAOM query did not complete: '+str(response.get('msg',response.get('status')))[:1000],'service',url)
+        page_rows=response.get('data');page_fields=response.get('fields')
+        if not isinstance(page_rows,list) or not isinstance(page_fields,list) or any(not isinstance(row,dict) for row in page_rows):raise ServiceError('MAST CAOM response has an unexpected record structure','protocol',url)
+        if payload['page']==1:fields=page_fields
+        paging=response.get('paging') or {}
+        try:
+            page_number=int(paging.get('page',payload['page']))
+            page_count=int(paging.get('pagesFiltered',1))
+            reported=max(reported,int(paging.get('rowsFiltered',0)))
+        except (AttributeError,TypeError,ValueError) as error:raise ServiceError('MAST CAOM returned invalid pagination','protocol',url) from error
+        if page_number!=payload['page'] or page_fields!=fields:raise ServiceError('MAST CAOM pagination changed its page number or schema','protocol',url)
+        records.extend(page_rows)
+        if not listing or page_number>=page_count:break
+        if not page_rows:raise ServiceError('MAST CAOM product list ended before its reported last page','protocol',url)
+        payload['page']+=1
+    reported=max(reported,len(records))
+    selected_records=records if listing else records[:maximum]
     table=Table()
     for field in fields:
-        name=field['name'];kind=field.get('type');values=[row.get(name) for row in records[:maximum]];mask=[value is None for value in values]
+        name=field['name'];kind=field.get('type');values=[row.get(name) for row in selected_records];mask=[value is None for value in values]
         dtype=float if kind in ['float','double'] else 'i8' if kind in ['int','long'] else bool if kind=='boolean' else str
         fill=0 if dtype in [float,'i8',bool] else ''
         table[name]=MaskedColumn([fill if value is None else value for value in values],mask=mask,dtype=dtype)
     for name in ['em_min','em_max']:
         if name in table.colnames:table[name]*=1e-9;table[name].unit='m'
-    products=product_rows(table,preset)
-    for row in products:row['coverage']='observation_product_list' if identifier is not None else 'service_footprint_cone_query'
-    checked=check_products(products,ra,dec,radius) if identifier is None else None
-    paging=response.get('paging',{});reported=int(paging.get('rowsFiltered',len(records)))
+    products=product_rows(table,preset) if selected_records else []
+    for row in products:
+        row['coverage']='observation_product_list' if listing else 'service_footprint_cone_query'
+        if listing:
+            row['observation_id']=row['observation_id'] if row['observation_id'] is not None else int(identifier)
+            row['product_query_available']=False
+    checked=check_products(products,ra,dec,radius) if not listing else None
     status='coverage_mismatch' if checked and products and checked['outside_query']==len(products) else 'ok' if products else 'empty'
-    return {'status':status,'service_id':'mast','service':url,'protocol':'mast_caom','products':products,
-            'rows':len(products),'columns':table.colnames,'reported_rows':reported,'truncated':reported>maximum or len(records)>maximum,'spatial_checks':checked,
-            'query_region':None if identifier is not None else {'ra_deg':ra,'dec_deg':dec,'radius_deg':radius},
-            'coverage_kind':'observation_product_list' if identifier is not None else 'service_footprint_cone_query','transport':transport,
-            'scientific_note':'MAST CAOM footprint/cone metadata; listed observations can cover a wide field. Request the selected observation product list. Science/auxiliary flags and public access rights apply; no products were downloaded.'}
+    result={'status':status,'service_id':'mast','service':url,'protocol':'mast_caom','products':products,
+            'rows':len(products),'columns':table.colnames,'reported_rows':reported,'truncated':reported>len(selected_records),'spatial_checks':checked,
+            'query_region':None if listing else {'ra_deg':ra,'dec_deg':dec,'radius_deg':radius},
+            'coverage_kind':'observation_product_list' if listing else 'service_footprint_cone_query','transport':transport}
+    if listing:
+        result.update(observation_id=int(identifier),scientific_note='MAST CAOM products of the selected observation. Any footprint shown comes from the individual product metadata. Science/auxiliary flags and public access rights apply.')
+    else:
+        result['scientific_note']='MAST CAOM footprint/cone metadata; listed observations can cover a wide field. Request the selected observation product list. Science/auxiliary flags and public access rights apply; no products were downloaded.'
+    return result
 
 
 def hips_fits_support(record):
@@ -368,25 +402,37 @@ def hips_cutout(worker,params):
 
 def search(worker,params):
     require('astropy','numpy')
-    from astropy.table import Table
     from fitsviewer_archive_geometry import image_field,select_products
-    field=image_field(worker,params) if params.get('path') else {}
-    if params.get('use_image_center',True):
-        if not field:raise ValueError('Open an image with a valid celestial WCS before searching its current footprint')
-        params=dict(params,**{key:field[key] for key in ('ra_deg','dec_deg','radius_deg')});params['frame']='icrs'
-    ra,dec,radius=region(params);maximum=max(1,min(int(params.get('max_rows',20)),500))
+    maximum=max(1,min(int(params.get('max_rows',20)),500))
     preset=next((item for item in ARCHIVE_PRESETS if item['id']==params.get('service_id')),None)
     if preset is None:raise ValueError('Choose a known survey/archive service')
+    if preset['id']=='mast' and params.get('observation_id') is not None:
+        result=mast_search(worker,params,preset,None,None,None,maximum)
+        result['prior_service_failures']=[]
+        return result
+    use_image_center=params.get('use_image_center',True)
+    field=image_field(worker,params) if use_image_center and params.get('path') else {}
+    if use_image_center:
+        if not field:raise ValueError('Open an image with a valid celestial WCS before searching its current footprint')
+        params=dict(params,**{key:field[key] for key in ('ra_deg','dec_deg','radius_deg')});params['frame']='icrs'
+    ra,dec,radius=region(params)
+    query_region=dict(field,ra_deg=ra,dec_deg=dec,radius_deg=radius)
+    coverage_kind='current_image_footprint' if use_image_center else 'manual_search_region'
+    collection=params.get('collection',preset.get('default_collection'))
+    collection_filter=''
+    if preset['protocol']=='tap' and preset.get('collections'):
+        collection_filter=collection_condition(collection,preset['collections'])
     failures=[];value=None
     for url in preset['urls']:
         worker.check_cancelled()
         try:
             if preset['id']=='mast' and '/api/v0/invoke' in url:
                 result=mast_search(worker,params,preset,ra,dec,radius,maximum);result['prior_service_failures']=failures
-                all_products=result['products'];selected,selection=select_products(all_products,field)
-                result.update(products=selected,rows=len(selected),status='ok' if selected else 'no_qualified_products' if all_products else result['status'],
-                              query_region=dict(field,ra_deg=ra,dec_deg=dec,radius_deg=radius),coverage_kind='current_image_footprint',
-                              diagnostics={'area_selection':selection,'unselected_products':all_products[:50]})
+                result.update(query_region=query_region,coverage_kind=coverage_kind,selected_collection=collection)
+                if use_image_center:
+                    all_products=result['products'];selected,selection=select_products(all_products,field)
+                    result.update(products=selected,rows=len(selected),status='ok' if selected else 'no_qualified_products' if all_products else result['status'],
+                                  diagnostics={'area_selection':selection,'unselected_products':all_products[:50]})
                 return result
             if preset['protocol']=='moc':
                 body,transport=fetch_bytes(url,params=dict(moc_region(field,ra,dec,radius),dataproduct_type='image',get='record',fmt='json',MAXREC=2000),cancel=params.get('_cancel'),timeout=params.get('timeout',60))
@@ -394,6 +440,18 @@ def search(worker,params):
                 except (ValueError,UnicodeError) as error:raise ServiceError('MOC service did not return JSON records','protocol',url) from error
                 if not isinstance(records,list) or any(not isinstance(row,dict) for row in records):raise ServiceError('MOC response has an unexpected record structure','protocol',url)
                 if records and not any(row.get('ID') or row.get('hips_service_url') for row in records):raise ServiceError('MOC response has no survey identifiers or preview services','protocol',url)
+                if not use_image_center:
+                    surveys=[row for row in sorted(records,key=hips_priority) if row.get('ID') or row.get('hips_service_url')]
+                    products=[{'row':i,'source':preset['label'],'service_id':preset['id'],
+                               'id':row.get('ID'),'title':row.get('obs_title') or row.get('ID') or row.get('hips_service_url'),
+                               'hips_id':row.get('ID'),'collection':row.get('obs_collection'),
+                               'product_type':'survey coverage metadata','coverage':'service_footprint_cone_query'}
+                              for i,row in enumerate(surveys[:maximum])]
+                    return {'status':'ok' if products else 'empty','service_id':preset['id'],'service':url,
+                            'products':products,'rows':len(products),'reported_rows':len(records),
+                            'truncated':len(surveys)>maximum or len(records)>=2000,'query_region':query_region,
+                            'coverage_kind':coverage_kind,'prior_service_failures':failures,'transport':transport,
+                            'scientific_note':'HiPS survey coverage intersecting the requested cone.'}
                 products=[];excluded={};supported_records=[]
                 # Rank the complete bounded response before truncation, so common
                 # science FITS surveys precede visualization-only/cube coverage.
@@ -416,32 +474,34 @@ def search(worker,params):
                                      'hips_tile_format':row.get('hips_tile_format'),'hips_cube_depth':row.get('hips_cube_depth'),
                                      'regime':row.get('obs_regime'),'copyright':row.get('obs_copyright'),'provenance_url':row.get('obs_progenitor_url')})
                 return {'status':'ok' if products else 'no_qualified_products' if records else 'empty','service_id':preset['id'],'service':url,'products':products,'rows':len(products),
-                        'reported_rows':len(records),'truncated':len(supported_records)>maximum or len(records)>=2000,'query_region':dict(field,ra_deg=ra,dec_deg=dec,radius_deg=radius),
+                        'reported_rows':len(records),'truncated':len(supported_records)>maximum or len(records)>=2000,'query_region':query_region,
                         'coverage_kind':'current_image_cutouts','prior_service_failures':failures,'transport':transport,'diagnostics':{'coverage_records':len(records),'excluded_coverage_records':excluded},
                         'scientific_note':'Only bounded cutouts of the current image footprint are listed. Survey coverage is internal discovery metadata; output images are resampled HiPS mosaics, not original exposures.'}
             options={'service':url,'protocol':preset['protocol'],'max_rows':maximum,'timeout':params.get('timeout',60),'_cancel':params.get('_cancel'),'_file_capability':file_capability_request(worker,params)}
             if preset['protocol']=='tap':
-                geometry=(f"CONTAINS(POINT('ICRS',{ra:.12f},{dec:.12f}),s_region)=1" if preset.get('center_coverage') else
+                geometry=(f"CONTAINS(POINT('ICRS',{ra:.12f},{dec:.12f}),s_region)=1" if use_image_center and preset.get('center_coverage') else
                           f"INTERSECTS(CIRCLE('ICRS',{ra:.12f},{dec:.12f},{radius:.12f}),s_region)=1")
                 columns='obs_collection,obs_id,obs_title,facility_name,instrument_name,dataproduct_type,calib_level,s_ra,s_dec,s_region,t_min,t_max,em_min,em_max,access_url,access_format,access_estsize'
                 columns=','.join(name for name in columns.split(',') if name not in preset.get('unsupported_columns',[]))
-                options['adql']=f"SELECT TOP {maximum} {columns} FROM {preset['table']} WHERE {geometry}"
-            else:options.update(ra_deg=ra,dec_deg=dec,size_deg=radius*2,format='image/fits')
-            collection=params['collection'] if 'collection' in params else preset.get('default_collection')
-            if collection:options['collection']=str(collection)[:128]
+                options['adql']=f"SELECT TOP {maximum} {columns} FROM {preset['table']} WHERE {geometry}{collection_filter}"
+            else:
+                options.update(ra_deg=ra,dec_deg=dec,size_deg=radius*2,format='image/fits')
+                if collection:options['collection']=str(collection)[:128]
             value=query(worker,options);break
         except ServiceError as error:
             failures.append({'service':url,'error':str(error),'category':error.category})
-            if preset['id']=='mast' and params.get('observation_id') is not None:raise
     if value is None:raise ServiceError('Archive interfaces failed: '+'; '.join(item['error'] for item in failures),failures[-1]['category'])
     table=read_table(value['_path'],format='votable',file_capability=file_capability_request(worker,params));products=product_rows(table,preset)
+    if not use_image_center and preset.get('center_coverage'):
+        for product in products:product['coverage']='service_footprint_cone_query'
     header_checks=sdss_header_footprints(worker,products,params) if preset['id']=='sdss_dr17' and field else None
     checked=check_products(products,ra,dec,radius)
-    all_products=products;products,selection=select_products(products,field)
+    all_products=products;selection=None
+    if use_image_center:products,selection=select_products(products,field)
     status='ok' if products else 'no_qualified_products' if all_products else value['status']
-    return dict(value,status=status,service_id=preset['id'],products=products,rows=len(products),prior_service_failures=failures,spatial_checks=checked,selected_collection=params.get('collection',preset.get('default_collection')),
-                query_region=dict(field,ra_deg=ra,dec_deg=dec,radius_deg=radius),coverage_kind='current_image_footprint',
-                diagnostics={'area_selection':selection,'header_verification':header_checks,'unselected_products':[row for row in all_products if row not in products][:50]},
+    return dict(value,status=status,service_id=preset['id'],products=products,rows=len(products),prior_service_failures=failures,spatial_checks=checked,selected_collection=collection,
+                query_region=query_region,coverage_kind=coverage_kind,
+                diagnostics={'area_selection':selection,'header_verification':header_checks,'unselected_products':[row for row in all_products if row not in products][:50] if use_image_center else []},
                 scientific_note=preset['product_scope']+'. Metadata search does not download or validate a product. Spatial coverage is reported by the service; inspect footprints and select science/weight/mask and processing level explicitly.')
 
 

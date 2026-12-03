@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 
 from fitsviewer_science import clean, require, bounded_path
+from fitsviewer_spectra import require_wavelength_axis
 
 MAX_SAMPLES = 1_000_000
 MAX_PREVIEW = 8192
@@ -141,10 +142,7 @@ class _Data:
         meta = packet.get('meta', {}).get('spectrum')
         if not isinstance(meta, dict) or 'x' not in packet:
             raise ValueError('Open a one-dimensional spectrum first')
-        label = str(meta.get('x_label', '')).lower()
-        source_unit = str(meta.get('x_unit', '')).lower().strip()
-        if any(v in label for v in ('sample', 'pixel', 'index', 'frequency', 'velocity', 'energy')) or source_unit.endswith('hz') or source_unit in ('pixel', 'pix', 'index', 's', 'sec', 'km/s', 'm/s', 'ev', 'kev'):
-            raise ValueError('Analysis requires a wavelength axis with an explicit supported unit')
+        require_wavelength_axis(meta)
         # These source arrays remain read-only; derived arrays and MC trials own memory.
         # 源数组只读，派生结果与 MC 样本单独分配，避免多保留一份完整源谱。
         self.x = np.asarray(packet['x'], dtype=float)
